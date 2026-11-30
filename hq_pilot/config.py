@@ -17,6 +17,7 @@ TUNING_DESCRIPTIONS: Dict[str, str] = {
     "dream_min_interval_hours": "Auto-Dream minimum interval gate in hours",
     "dream_min_sessions": "Auto-Dream minimum sessions gate",
     "dream_force_nightly": "If true, always run Dreaming at dream_cron regardless of gates",
+    "dream_skip_if_idle": "If true, skip nightly Dreaming (0-LLM, no empty archive) when there is no substantive activity",
     "digest_cron": "Daily L0 Digest morning report time (HH:MM)",
     "inbox_lease_ttl_sec": "Event inbox lease TTL in seconds (15 min default)",
     "inbox_max_attempts": "Max event delivery attempts before moving to dead letter",
@@ -31,8 +32,10 @@ TUNING_DESCRIPTIONS: Dict[str, str] = {
     "general_nightly_reset": "If true, mark #General for in-place /new rotation after nightly closeout",
     "general_rotation_quiet_minutes": "Continuous quiet minutes required before executing due nightly #General /new rotation",
     "transcript_busy_window_sec": "Seconds since post-Stop transcript write within which a session is treated as busy",
+    "distill_idle_enabled": "If true, enable legacy periodic idle-session distillation polling (false uses state-transition triggers + cooldown batching)",
     "distill_idle_minutes": "Idle threshold in minutes for incremental session distillation",
     "distill_min_new_turns": "Minimum new turns required for incremental distillation",
+    "distill_cooldown_minutes": "Fixed cooldown window in minutes after a daytime session_distill leading-edge run",
     "dirty_worktree_warn_hours": "Hours before dirty worktree triggers morning digest warning",
     "git_sync_debounce_minutes": "Debounce window in minutes for HQ repo auto git sync",
     "past_messages_limit": "Max recent outbound messages injected into prompt to avoid repetition",
@@ -51,6 +54,7 @@ class TuningConfig:
     dream_min_interval_hours: int = 24
     dream_min_sessions: int = 5
     dream_force_nightly: bool = True
+    dream_skip_if_idle: bool = True
     digest_cron: str = "09:30"
     inbox_lease_ttl_sec: int = 900
     inbox_max_attempts: int = 3
@@ -65,8 +69,10 @@ class TuningConfig:
     general_nightly_reset: bool = True
     general_rotation_quiet_minutes: int = 60
     transcript_busy_window_sec: int = 120
+    distill_idle_enabled: bool = False
     distill_idle_minutes: int = 60
     distill_min_new_turns: int = 8
+    distill_cooldown_minutes: int = 30
     dirty_worktree_warn_hours: int = 48
     git_sync_debounce_minutes: int = 120
     past_messages_limit: int = 5

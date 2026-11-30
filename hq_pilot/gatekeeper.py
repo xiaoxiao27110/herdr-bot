@@ -169,6 +169,13 @@ def scan_repo_commits(
         if last_sha == head_sha:
             continue
 
+        # Any real new commit on a tracked branch signals daytime distill trigger (0-LLM)
+        request_distill_trigger(
+            db,
+            reason=f"git_commit:{repo_name}:{head_sha[:8]}",
+            now=ts,
+        )
+
         diff_res = subprocess.run(
             ["git", "diff", "--name-only", f"{last_sha}..{head_sha}"],
             cwd=str(repo_path),
@@ -245,6 +252,147 @@ def detect_manual_touch(
     return None
 
 
+def request_distill_trigger(
+    db: HQDatabase,
+    reason: str,
+    now: Optional[int] = None,
+) -> None:
+    """Mark `distill_dirty='1'` and append a deduplicated, bounded reason summary (0-disk, 0-LLM)."""
+    ts = int(now if now is not None else time.time())
+    db.set_meta("distill_dirty", "1", now=ts)
+    cleaned = " ".join(str(reason or "").split()).strip()
+    if not cleaned:
+        return
+    if len(cleaned) > 120:
+        cleaned = cleaned[:117] + "..."
+    existing_raw = (db.get_meta("distill_dirty_reasons") or "").strip()
+    items = [p.strip() for p in existing_raw.split(";") if p.strip()] if existing_raw else []
+    if cleaned not in items:
+        items.append(cleaned)
+    items = items[-20:]
+    joined = "; ".join(items)
+    while len(joined) > 512 and len(items) > 1:
+        items.pop(0)
+        joined = "; ".join(items)
+    if len(joined) > 512:
+        joined = joined[:512]
+    db.set_meta("distill_dirty_reasons", joined, now=ts)
+
+
+def collect_distill_slices(
+    db: HQDatabase,
+    cursors: CursorStore,
+    agent_adapter: CodingAgentAdapter,
+    config: HQConfig,
+    now: Optional[int] = None,
+    force_all: bool = False,
+) -> List[Dict[str, Any]]:
+    """Collect unsummarized transcript slices across active, pinned, and sealed sessions (OSError-safe)."""
+    ts = int(now if now is not None else time.time())
+    min_turns = 1 if force_all else config.tuning.distill_min_new_turns
+    idle_sec = 0 if force_all else config.tuning.distill_idle_minutes * 60
+    slices: List[Dict[str, Any]] = []
+    seen_sids: set[str] = set()
+
+    for sess in db.list_sessions(statuses=["active", "pinned", "sealed"]):
+        agent_sid = sess.get("agent_session_id")
+        tpath = sess.get("transcript_path")
+        if not agent_sid or not tpath:
+            continue
+        sid_str = str(agent_sid)
+        if sid_str in seen_sids:
+            continue
+        last_active = int(sess.get("last_active_at") or 0)
+        if (ts - last_active) < idle_sec:
+            continue
+        try:
+            if not Path(str(tpath)).exists():
+                continue
+        except OSError:
+            continue
+
+        cur = cursors.get_transcript_cursor(sid_str)
+        from_line = int(cur["last_summarized_line"])
+        try:
+            turns, total_lines = agent_adapter.read_transcript_slice(
+                str(tpath), from_line=from_line
+            )
+        except OSError:
+            continue
+        if len(turns) < min_turns:
+            continue
+
+        seen_sids.add(sid_str)
+        slices.append(
+            {
+                "session_key": str(sess["session_key"]),
+                "agent_session_id": sid_str,
+                "transcript_path": str(tpath),
+                "from_line": from_line,
+                "to_line": total_lines,
+                "new_turns_count": len(turns),
+                "turns": [
+                    {"role": t.role, "text": t.text, "timestamp": t.timestamp}
+                    for t in turns
+                ],
+            }
+        )
+    return slices
+
+
+def enqueue_batched_distill(
+    db: HQDatabase,
+    cursors: CursorStore,
+    agent_adapter: CodingAgentAdapter,
+    config: HQConfig,
+    now: Optional[int] = None,
+    force_all: bool = True,
+    reason: str = "",
+) -> int:
+    """Merge all eligible unsummarized session slices into a single `session_distill` event (0 if none)."""
+    ts = int(now if now is not None else time.time())
+    slices = collect_distill_slices(
+        db, cursors, agent_adapter, config, now=ts, force_all=force_all
+    )
+    if not slices:
+        return 0
+
+    if len(slices) == 1:
+        s0 = slices[0]
+        dedupe_key = f"distill:{s0['agent_session_id']}:{s0['from_line']}:{s0['to_line']}"
+        payload: Dict[str, Any] = {
+            **s0,
+            "sessions": slices,
+            "batched": False,
+        }
+    else:
+        sig = "|".join(
+            f"{s['agent_session_id']}:{s['from_line']}:{s['to_line']}"
+            for s in sorted(slices, key=lambda item: str(item["agent_session_id"]))
+        )
+        digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+        dedupe_key = f"distill:batch:{len(slices)}:{digest}"
+        payload = {
+            "session_key": "batch",
+            "session_keys": [str(s["session_key"]) for s in slices],
+            "batched": True,
+            "total_new_turns": sum(int(s["new_turns_count"]) for s in slices),
+            "sessions": slices,
+        }
+    if reason:
+        payload["trigger_reason"] = str(reason)
+
+    eid = db.enqueue_event(
+        source="session_distill",
+        dedupe_key=dedupe_key,
+        priority=30,
+        available_at=ts,
+        payload=payload,
+        now=ts,
+    )
+    return 1 if eid is not None else 0
+
+
 def scan_distill_candidates(
     db: HQDatabase,
     cursors: CursorStore,
@@ -256,46 +404,21 @@ def scan_distill_candidates(
     """Scan active, pinned, and sealed sessions for unsummarized transcript slices."""
     ts = int(now if now is not None else time.time())
     enqueued: List[str] = []
-    min_turns = 1 if force_all else config.tuning.distill_min_new_turns
-    idle_sec = 0 if force_all else config.tuning.distill_idle_minutes * 60
-
-    for sess in db.list_sessions(statuses=["active", "pinned", "sealed"]):
-        agent_sid = sess.get("agent_session_id")
-        tpath = sess.get("transcript_path")
-        if not agent_sid or not tpath:
-            continue
-        last_active = int(sess.get("last_active_at") or 0)
-        if (ts - last_active) < idle_sec:
-            continue
-
-        cur = cursors.get_transcript_cursor(str(agent_sid))
-        from_line = int(cur["last_summarized_line"])
-        turns, total_lines = agent_adapter.read_transcript_slice(str(tpath), from_line=from_line)
-        if len(turns) < min_turns:
-            continue
-
-        dedupe_key = f"distill:{agent_sid}:{from_line}:{total_lines}"
+    slices = collect_distill_slices(
+        db, cursors, agent_adapter, config, now=ts, force_all=force_all
+    )
+    for sl in slices:
+        dedupe_key = f"distill:{sl['agent_session_id']}:{sl['from_line']}:{sl['to_line']}"
         eid = db.enqueue_event(
             source="session_distill",
             dedupe_key=dedupe_key,
             priority=30,
             available_at=ts,
-            payload={
-                "session_key": sess["session_key"],
-                "agent_session_id": str(agent_sid),
-                "transcript_path": str(tpath),
-                "from_line": from_line,
-                "to_line": total_lines,
-                "new_turns_count": len(turns),
-                "turns": [
-                    {"role": t.role, "text": t.text, "timestamp": t.timestamp}
-                    for t in turns
-                ],
-            },
+            payload=sl,
             now=ts,
         )
         if eid is not None:
-            enqueued.append(str(sess["session_key"]))
+            enqueued.append(str(sl["session_key"]))
     return enqueued
 
 

@@ -19,6 +19,7 @@ class TestConfigAndTuning(unittest.TestCase):
         self.assertEqual(t.dream_min_interval_hours, 24)
         self.assertEqual(t.dream_min_sessions, 5)
         self.assertTrue(t.dream_force_nightly)
+        self.assertTrue(t.dream_skip_if_idle)
         self.assertEqual(t.digest_cron, "09:30")
         self.assertEqual(t.inbox_lease_ttl_sec, 900)
         self.assertEqual(t.inbox_max_attempts, 3)
@@ -34,8 +35,10 @@ class TestConfigAndTuning(unittest.TestCase):
         self.assertEqual(t.general_rotation_quiet_minutes, 60)
         self.assertEqual(t.transcript_busy_window_sec, 120)
         self.assertFalse(hasattr(t, "topic_idle_seal_minutes"))
+        self.assertFalse(t.distill_idle_enabled)
         self.assertEqual(t.distill_idle_minutes, 60)
         self.assertEqual(t.distill_min_new_turns, 8)
+        self.assertEqual(t.distill_cooldown_minutes, 30)
         self.assertEqual(t.dirty_worktree_warn_hours, 48)
         self.assertEqual(t.git_sync_debounce_minutes, 120)
 
@@ -85,12 +88,27 @@ class TestConfigAndTuning(unittest.TestCase):
                 hq_main(["config", "set", "general_rotate_quiet_minutes", "15", "--hq-dir", str(hq_dir)]),
                 0,
             )
+            self.assertEqual(
+                hq_main(["config", "set", "distill_idle_enabled", "true", "--hq-dir", str(hq_dir)]),
+                0,
+            )
+            self.assertEqual(
+                hq_main(["config", "set", "distill_cooldown_minutes", "45", "--hq-dir", str(hq_dir)]),
+                0,
+            )
+            self.assertEqual(
+                hq_main(["config", "set", "dream_skip_if_idle", "false", "--hq-dir", str(hq_dir)]),
+                0,
+            )
             self.assertTrue(cfg.reload_if_changed())
             self.assertEqual(cfg.tuning.commit_debounce_sec, 120)
             self.assertFalse(cfg.tuning.dream_force_nightly)
             self.assertEqual(cfg.tuning.general_max_turns, 45)
             self.assertEqual(cfg.tuning.general_rotate_transcript_mb, 12)
             self.assertEqual(cfg.tuning.general_rotate_quiet_minutes, 15)
+            self.assertTrue(cfg.tuning.distill_idle_enabled)
+            self.assertEqual(cfg.tuning.distill_cooldown_minutes, 45)
+            self.assertFalse(cfg.tuning.dream_skip_if_idle)
 
             with self.assertRaises(ValueError):
                 update_tuning_value(hq_dir, "commit_debounce_sec", "not-an-int")

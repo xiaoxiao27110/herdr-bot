@@ -16,8 +16,9 @@ from hq_pilot.agents.registry import get_agent_adapter
 from hq_pilot.channels.base import MessagingChannel
 from hq_pilot.channels.registry import get_channel
 from hq_pilot.config import HQConfig, load_config, load_secrets_env
+from hq_pilot.cursors import CursorStore
 from hq_pilot.db import HQDatabase
-from hq_pilot.gatekeeper import detect_manual_touch
+from hq_pilot.gatekeeper import detect_manual_touch, request_distill_trigger
 
 
 def _discover_hq_dir(
@@ -71,9 +72,12 @@ def _transcript_has_user_input(adapter: CodingAgentAdapter, tpath: str) -> bool:
     if not tpath:
         return False
     p = Path(tpath)
-    if not p.exists():
+    try:
+        if not p.exists():
+            return False
+        turns, _ = adapter.read_transcript_slice(str(p), from_line=0)
+    except OSError:
         return False
-    turns, _ = adapter.read_transcript_slice(str(p), from_line=0)
     return any(t.role == "user" and t.text.strip() for t in turns)
 
 
@@ -118,17 +122,22 @@ def handle_hook_event(
             }
         reply_key = os.environ.get("HQ_EPHEMERAL_REPLY_KEY", "").strip()
         transcript_path = event.transcript_path
-        if reply_key and transcript_path and Path(transcript_path).exists():
-            turns, _ = adapter.read_transcript_slice(transcript_path, from_line=0)
-            assistant_msgs = [
-                t.text for t in turns if t.role == "assistant" and t.text.strip()
-            ]
-            if assistant_msgs:
-                db = HQDatabase(cfg.hq_dir / ".hq" / "runtime.sqlite")
-                try:
-                    db.set_meta(reply_key, assistant_msgs[-1], now=ts)
-                finally:
-                    db.close()
+        if reply_key and transcript_path:
+            try:
+                tpath_ephemeral = Path(transcript_path)
+                if tpath_ephemeral.exists():
+                    turns, _ = adapter.read_transcript_slice(transcript_path, from_line=0)
+                    assistant_msgs = [
+                        t.text for t in turns if t.role == "assistant" and t.text.strip()
+                    ]
+                    if assistant_msgs:
+                        db = HQDatabase(cfg.hq_dir / ".hq" / "runtime.sqlite")
+                        try:
+                            db.set_meta(reply_key, assistant_msgs[-1], now=ts)
+                        finally:
+                            db.close()
+            except OSError:
+                pass
         return {
             "status": "ok",
             "event": event.raw_event_name or "Stop",
@@ -341,10 +350,20 @@ def handle_hook_event(
         if event.kind == "stop":
             tpath = transcript_path or sess.get("transcript_path")
             reply_pushed = False
-            if tpath and Path(str(tpath)).exists():
+            tpath_obj: Optional[Path] = None
+            tpath_exists = False
+            if tpath:
                 tpath_obj = Path(str(tpath))
+                try:
+                    tpath_exists = tpath_obj.exists()
+                except OSError:
+                    tpath_exists = False
+            if tpath_obj is not None and tpath_exists:
                 offset = int(sess.get("reply_line_offset") or 0)
-                turns, total_lines = adapter.read_transcript_slice(str(tpath_obj), from_line=offset)
+                try:
+                    turns, total_lines = adapter.read_transcript_slice(str(tpath_obj), from_line=offset)
+                except OSError:
+                    turns, total_lines = [], 0
                 user_msgs = [t.text for t in turns if t.role == "user"]
                 assistant_msgs = [t.text for t in turns if t.role == "assistant"]
                 new_turns = int(sess.get("turn_count") or 0) + len(user_msgs)
@@ -446,6 +465,30 @@ def handle_hook_event(
                     if consume_origin or (not daemon_waiting and pending_approval):
                         db.delete_meta(f"pending_approval_reply:{skey}")
                         db.delete_meta(f"last_input_origin:{skey}")
+
+                # AfterAgent water-meter distill trigger (0-LLM, short-circuited if already dirty)
+                eff_agent_sid = agent_sid or str(sess.get("agent_session_id") or "")
+                if eff_agent_sid and db.get_meta("distill_dirty") != "1":
+                    try:
+                        cursors = CursorStore(cfg.hq_dir / ".hq" / "cursors.json")
+                        from_line = int(
+                            cursors.get_transcript_cursor(eff_agent_sid)["last_summarized_line"]
+                        )
+                        distill_turns, distill_total = adapter.read_transcript_slice(
+                            str(tpath_obj), from_line=from_line
+                        )
+                        min_turns = int(cfg.tuning.distill_min_new_turns)
+                        if len(distill_turns) >= min_turns:
+                            has_tool_steps = (distill_total - from_line) > len(distill_turns)
+                            total_text_chars = sum(len(t.text) for t in distill_turns)
+                            if has_tool_steps or total_text_chars >= 400:
+                                request_distill_trigger(
+                                    db,
+                                    reason=f"hook_stop:{skey}",
+                                    now=ts,
+                                )
+                    except OSError:
+                        pass
             if not daemon_waiting_cur and pending_approval_cur:
                 db.delete_meta(f"pending_approval_reply:{skey}")
                 db.delete_meta(f"last_input_origin:{skey}")

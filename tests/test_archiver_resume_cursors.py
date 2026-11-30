@@ -9,7 +9,7 @@ import unittest
 from hq_pilot.agents.agy import AgyAdapter
 from hq_pilot.archiver import archive_eligible_sessions
 from hq_pilot.cli import main as hq_main
-from hq_pilot.config import load_config
+from hq_pilot.config import load_config, update_tuning_value
 from hq_pilot.cursors import CursorStore
 from hq_pilot.daemon import HQDaemon
 from hq_pilot.db import HQDatabase
@@ -135,6 +135,8 @@ class TestArchiverResumeCursors(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             hq_dir = Path(tmp) / "acme-hq"
             hq_main(["init", str(hq_dir)])
+            # Explicitly enable legacy idle-polling mode for this test
+            update_tuning_value(hq_dir, "distill_idle_enabled", "true")
             t_active = Path(tmp) / "t_active.jsonl"
             t_pinned = Path(tmp) / "t_pinned.jsonl"
             t_sealed = Path(tmp) / "t_sealed.jsonl"

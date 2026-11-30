@@ -331,7 +331,7 @@ class TestDreamAndDistillHardening(unittest.TestCase):
                 # Set last_dream_success_at to 2026-11-26 23:30 -> neither archive included
                 nov26_ts = int(datetime(2026, 11, 26, 23, 30, 0).timestamp())
                 daemon.db.set_meta("last_dream_success_at", str(nov26_ts), now=nov26_ts)
-                res3 = daemon.run_dream(now=30000, archive=False)
+                res3 = daemon.run_dream(now=30000, archive=False, force=True)
                 self.assertTrue(res3.ok)
                 self.assertEqual(res3.included_archives, [])
                 p3 = (hq_dir / ".hq" / "prompts" / "dream-30000.md").read_text(encoding="utf-8")

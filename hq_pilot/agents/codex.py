@@ -866,35 +866,41 @@ class CodexAdapter(CodingAgentAdapter):
 
     def count_transcript_lines(self, transcript_path: str | Path) -> int:
         path = Path(transcript_path)
-        if not path.exists():
+        try:
+            if not path.exists():
+                return 0
+            with path.open("r", encoding="utf-8") as fh:
+                return sum(1 for _ in fh)
+        except OSError:
             return 0
-        with path.open("r", encoding="utf-8") as fh:
-            return sum(1 for _ in fh)
 
     def read_transcript_slice(
         self, transcript_path: str | Path, from_line: int = 0
     ) -> Tuple[List[Turn], int]:
         path = Path(transcript_path)
-        if not path.exists():
-            return [], 0
         turns: List[Turn] = []
         total = 0
-        with path.open("r", encoding="utf-8") as fh:
-            for idx, line in enumerate(fh):
-                total = idx + 1
-                if idx < from_line:
-                    continue
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    t = _parse_codex_rollout_line(obj, line_no=idx)
-                    if t is not None:
-                        turns.append(t)
+        try:
+            if not path.exists():
+                return [], 0
+            with path.open("r", encoding="utf-8") as fh:
+                for idx, line in enumerate(fh):
+                    total = idx + 1
+                    if idx < from_line:
+                        continue
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict):
+                        t = _parse_codex_rollout_line(obj, line_no=idx)
+                        if t is not None:
+                            turns.append(t)
+        except OSError:
+            return [], 0
         return turns, total
 
     def ensure_hooks_installed(

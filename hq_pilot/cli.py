@@ -391,7 +391,7 @@ def cmd_digest(args: argparse.Namespace) -> int:
 def cmd_dream(args: argparse.Namespace) -> int:
     daemon = HQDaemon(args.hq_dir)
     try:
-        res = daemon.run_dream(archive=not bool(args.no_archive))
+        res = daemon.run_dream(archive=not bool(args.no_archive), force=True)
         if res.reply:
             print(res.reply)
         if res.ok:

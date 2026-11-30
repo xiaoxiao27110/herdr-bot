@@ -756,8 +756,9 @@ class TestV2InteractionFlows(unittest.TestCase):
                 # First Feishu message after daytime rotation carries handoff summary + 1-time subtle notice
                 ch.inbound.append(InboundMessage(2, "c1", None, "u1", "继续刚才的", message_id="m-after-day"))
                 daemon.run_once(now=1000 + 56 * 60)
-                self.assertIn("上一轮会话交接摘要", term.prompt_calls[-1]["text"])
-                self.assertIn("已完成第一阶段排查", term.prompt_calls[-1]["text"])
+                general_prompts = [p for p in term.prompt_calls if p["name"] == GENERAL_PANE_NAME]
+                self.assertIn("上一轮会话交接摘要", general_prompts[-1]["text"])
+                self.assertIn("已完成第一阶段排查", general_prompts[-1]["text"])
                 self.assertIn("当前对话上下文较长", ch.card_updates[-1]["text"])
 
                 # --- Part B: Transcript file size >= 8MB triggers daytime rotation after hot-adjusted quiet window ---
@@ -3340,10 +3341,10 @@ class TestV2InteractionFlows(unittest.TestCase):
                 self.assertNotIn("无新增", after_today)
                 self.assertNotIn("<!-- distill:general:1:2 -->", after_today)
 
-                # Transcript cursor still advanced properly
+                # Transcript cursor still advanced properly, while NOOP does NOT inflate sessions_since_dream
                 cursor_info = daemon.cursors.get_transcript_cursor("conv-noop-1")
                 self.assertEqual(cursor_info.get("last_summarized_line"), 2)
-                self.assertEqual(daemon.db.get_meta("sessions_since_dream"), "1")
+                self.assertIsNone(daemon.db.get_meta("sessions_since_dream"))
             finally:
                 daemon.close()
 

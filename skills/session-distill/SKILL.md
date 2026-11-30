@@ -5,10 +5,16 @@ description: Incrementally distill transcript slices [last_summarized_line .. EO
 
 # Session Distill Skill
 
-Triggered during idle windows (`distill_idle_minutes` & `distill_min_new_turns`) across `active`, `pinned`, and `sealed` sessions, and forced for all unsummarized lines at `23:30` Step 0.
+Triggered on a zero-idle-burn leading-edge + cooldown-batching model across `active`, `pinned`, and `sealed` sessions:
+- **3 State-Transition Triggers** (0-LLM local checks):
+  1. `AfterAgent` Stop hook water meter (`distill_min_new_turns` plus substantive signal: tool steps or >= 400 chars).
+  2. New `git commit` on any registered repo's tracked branch.
+  3. Session close / handoff (`seal_session`, `rotate_general_session`, or manual terminal pane exit/unbind).
+- **Leading-Edge + Cooldown Batching**: Fires immediately on the first trigger when idle, merges all unsummarized session slices into a single `session_distill` run, then enters a fixed `distill_cooldown_minutes` (default 30 min) cooldown where subsequent triggers coalesce into at most one trailing batched run when cooldown expires. Legacy periodic idle polling (`distill_idle_minutes`) is off by default (`distill_idle_enabled: false`).
+- **Nightly Closeout**: At `dream_cron` (`23:30`) Step 0, all remaining unsummarized lines across sessions are batched into at most one distill run (0-LLM if none).
 
 ## Output Rules
-- Summarize ONLY the provided `turns` slice (`[from_line .. to_line]`).
+- Summarize ONLY the provided `turns` slice (`[from_line .. to_line]`) — or each entry in `sessions[].turns` when batched.
 - Emit at most 3 high-signal tag types:
   - `[DECISION]` — architectural or implementation decision with rationale
   - `[CONTRACT_CHANGE]` — cross-repo interface change referencing `<repo>@<sha>` or `<repo>:<relpath>`

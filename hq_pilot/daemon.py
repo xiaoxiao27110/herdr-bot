@@ -23,7 +23,9 @@ from hq_pilot.cursors import CursorStore
 from hq_pilot.db import EventRow, HQDatabase
 from hq_pilot.gatekeeper import (
     detect_manual_touch,
+    enqueue_batched_distill,
     parse_blocked_prompt,
+    request_distill_trigger,
     scan_distill_candidates,
     scan_pane_blocked,
     scan_repo_commits,
@@ -111,6 +113,7 @@ _DISTILL_ITEM_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _DISTILL_COMMENT_LINE_RE = re.compile(r"^\s*<!--\s*distill:[^>]*-->\s*$")
+_HTML_COMMENT_LINE_RE = re.compile(r"^\s*<!--.*-->\s*$")
 _TODAY_WAL_HEADER_RE = re.compile(r"^\s*#\s*Today\s+WAL\b", re.IGNORECASE)
 _ACTIVE_WIP_HEADER_RE = re.compile(r"^\s*#\s*Active\s+Cross-Repo\s+WIP\b", re.IGNORECASE)
 _DIGEST_HEADING_RE = re.compile(r"^\s*#{1,4}\s*.*晨报")
@@ -140,7 +143,7 @@ def _is_noop_distill_reply(reply: str) -> bool:
 
 
 def _clean_wal_text(raw: str) -> str:
-    """Strip default WAL header, distill HTML comments, and noop distill noise lines."""
+    """Strip default WAL header, HTML comment lines, and noop distill noise lines."""
     if not raw:
         return ""
     kept: List[str] = []
@@ -150,7 +153,7 @@ def _clean_wal_text(raw: str) -> str:
             if kept and kept[-1] != "":
                 kept.append("")
             continue
-        if _DISTILL_COMMENT_LINE_RE.match(stripped):
+        if _DISTILL_COMMENT_LINE_RE.match(stripped) or _HTML_COMMENT_LINE_RE.match(stripped):
             continue
         if _TODAY_WAL_HEADER_RE.match(stripped):
             continue
@@ -374,6 +377,7 @@ class DreamResult:
     guard_violations: List[str] = field(default_factory=list)
     error: str = ""
     included_archives: List[str] = field(default_factory=list)
+    skipped: bool = False
 
 
 @dataclass
@@ -866,11 +870,13 @@ class HQDaemon:
             except ValueError:
                 pass
         tpath = session.get("transcript_path")
-        if tpath and Path(str(tpath)).exists():
+        if tpath:
             try:
-                st_mtime = int(Path(str(tpath)).stat().st_mtime)
-                if st_mtime <= now + 5:
-                    return st_mtime
+                p = Path(str(tpath))
+                if p.exists():
+                    st_mtime = int(p.stat().st_mtime)
+                    if st_mtime <= now + 5:
+                        return st_mtime
             except OSError:
                 pass
         return 0
@@ -884,9 +890,11 @@ class HQDaemon:
             except ValueError:
                 pass
         tpath = session.get("transcript_path")
-        if tpath and Path(str(tpath)).exists():
+        if tpath:
             try:
-                return int(Path(str(tpath)).stat().st_size)
+                p = Path(str(tpath))
+                if p.exists():
+                    return int(p.stat().st_size)
             except OSError:
                 pass
         return 0
@@ -941,16 +949,24 @@ class HQDaemon:
 
         win = int(self.config.tuning.transcript_busy_window_sec)
         tpath = session.get("transcript_path")
-        if win > 0 and tpath and Path(str(tpath)).exists():
-            mtime = self._get_valid_transcript_mtime(session, now)
-            if mtime > 0 and 0 <= (now - mtime) < win:
-                total_lines = self.agent_adapter.count_transcript_lines(str(tpath))
-                reply_offset = int(session.get("reply_line_offset") or 0)
-                last_stop_mtime = int(self.db.get_meta(f"last_stop_mtime:{skey}") or "0")
-                if total_lines > reply_offset or (
-                    last_stop_mtime > 0 and mtime > last_stop_mtime
-                ):
-                    return True, "transcript_active", hint
+        if win > 0 and tpath:
+            try:
+                tpath_exists = Path(str(tpath)).exists()
+            except OSError:
+                tpath_exists = False
+            if tpath_exists:
+                mtime = self._get_valid_transcript_mtime(session, now)
+                if mtime > 0 and 0 <= (now - mtime) < win:
+                    try:
+                        total_lines = self.agent_adapter.count_transcript_lines(str(tpath))
+                    except OSError:
+                        total_lines = 0
+                    reply_offset = int(session.get("reply_line_offset") or 0)
+                    last_stop_mtime = int(self.db.get_meta(f"last_stop_mtime:{skey}") or "0")
+                    if total_lines > reply_offset or (
+                        last_stop_mtime > 0 and mtime > last_stop_mtime
+                    ):
+                        return True, "transcript_active", hint
 
         return False, "", ""
 
@@ -961,17 +977,21 @@ class HQDaemon:
         _ = now
         lines: List[str] = []
         tpath = current.get("transcript_path")
-        if tpath and Path(str(tpath)).exists():
-            turns, _ = self.agent_adapter.read_transcript_slice(str(tpath), from_line=0)
-            recent_turns = turns[-4:]
-            if recent_turns:
-                lines.append("### 上一轮总管会话最近上下文")
-                for t in recent_turns:
-                    role_label = "用户" if t.role == "user" else "总管"
-                    clean = " ".join(t.text.split())
-                    if len(clean) > 180:
-                        clean = clean[:177] + "..."
-                    lines.append(f"- {role_label}：{clean}")
+        if tpath:
+            try:
+                if Path(str(tpath)).exists():
+                    turns, _ = self.agent_adapter.read_transcript_slice(str(tpath), from_line=0)
+                    recent_turns = turns[-4:]
+                    if recent_turns:
+                        lines.append("### 上一轮总管会话最近上下文")
+                        for t in recent_turns:
+                            role_label = "用户" if t.role == "user" else "总管"
+                            clean = " ".join(t.text.split())
+                            if len(clean) > 180:
+                                clean = clean[:177] + "..."
+                            lines.append(f"- {role_label}：{clean}")
+            except OSError:
+                pass
 
         if not lines:
             recent_out = self._get_recent_outbound()[-3:]
@@ -1077,6 +1097,7 @@ class HQDaemon:
         self.db.set_meta("general_handoff_pending", "1", now=now)
         self.db.set_meta("general_rotation_notice_pending", norm_reason, now=now)
         self.db.delete_meta("general_rotation_due")
+        request_distill_trigger(self.db, reason=f"rotate:{skey}", now=now)
         return True
 
     def _maybe_run_due_general_rotation(self, now: int) -> bool:
@@ -1178,6 +1199,7 @@ class HQDaemon:
             _upsert_active_wip_index(
                 self.hq_dir, t_slug, t_repo, t_branch, status="sealed"
             )
+        request_distill_trigger(self.db, reason=f"seal:{skey}", now=ts)
         return updated
 
     def _resolve_pane_name(self, session: Dict[str, Any]) -> str:
@@ -1455,8 +1477,10 @@ class HQDaemon:
 
             p = panes_by_id.get(pane_id)
             if p is None:
+                closed_skey = str(binding.get("session_key") or pane_id)
                 self.db.delete_meta(meta_key)
                 self._seen_live_manual_panes.discard(pane_id)
+                request_distill_trigger(self.db, reason=f"manual_close:{closed_skey}", now=now)
                 continue
 
             if self._is_pane_live(p):
@@ -1479,8 +1503,10 @@ class HQDaemon:
                         now=now,
                     )
             elif pane_id in self._seen_live_manual_panes:
+                closed_skey = str(binding.get("session_key") or pane_id)
                 self._seen_live_manual_panes.discard(pane_id)
                 self.db.delete_meta(meta_key)
+                request_distill_trigger(self.db, reason=f"manual_close:{closed_skey}", now=now)
 
     def _materialize_long_prompt(self, prompt: str, tag: str, now: int) -> str:
         """Persist long prompts (>2KB) or distill/dream/digest prompts to a file and return a short instruction."""
@@ -1714,11 +1740,12 @@ class HQDaemon:
         agent_sid = session.get("agent_session_id")
         prev_turns = int(session.get("turn_count") or 0)
         tpath_before = session.get("transcript_path")
-        offset_before = (
-            self.agent_adapter.count_transcript_lines(str(tpath_before))
-            if tpath_before
-            else 0
-        )
+        offset_before = 0
+        if tpath_before:
+            try:
+                offset_before = self.agent_adapter.count_transcript_lines(str(tpath_before))
+            except OSError:
+                offset_before = 0
         self.db.record_dispatch(skey, agent_sid, delivery_prompt, now=now)
         self.db.set_meta(f"last_input_origin:{skey}", "daemon", now=now)
         self.db.delete_meta(f"pending_approval_reply:{skey}")
@@ -1759,15 +1786,19 @@ class HQDaemon:
         else:
             transcript_reply = ""
             tpath_after = fresh.get("transcript_path") or tpath_before
-            if tpath_after and Path(str(tpath_after)).exists():
-                turns, _ = self.agent_adapter.read_transcript_slice(
-                    str(tpath_after), from_line=offset_before
-                )
-                assistant_msgs = [
-                    t.text for t in turns if t.role == "assistant" and t.text.strip()
-                ]
-                if assistant_msgs:
-                    transcript_reply = assistant_msgs[-1]
+            if tpath_after:
+                try:
+                    if Path(str(tpath_after)).exists():
+                        turns, _ = self.agent_adapter.read_transcript_slice(
+                            str(tpath_after), from_line=offset_before
+                        )
+                        assistant_msgs = [
+                            t.text for t in turns if t.role == "assistant" and t.text.strip()
+                        ]
+                        if assistant_msgs:
+                            transcript_reply = assistant_msgs[-1]
+                except OSError:
+                    pass
             if transcript_reply:
                 reply = transcript_reply
             elif self.terminal_driver.name != "herdr":
@@ -2028,10 +2059,29 @@ class HQDaemon:
             return
 
         if ev.source == "session_distill":
-            skey = str(ev.payload.get("session_key", ""))
-            agent_sid = str(ev.payload.get("agent_session_id", ""))
-            tpath = str(ev.payload.get("transcript_path", ""))
-            to_line = int(ev.payload.get("to_line", 0))
+            raw_sessions = ev.payload.get("sessions")
+            slices: List[Dict[str, Any]] = []
+            if isinstance(raw_sessions, list) and raw_sessions:
+                slices = [s for s in raw_sessions if isinstance(s, dict)]
+            else:
+                slices = [
+                    {
+                        "session_key": str(ev.payload.get("session_key", "")),
+                        "agent_session_id": str(ev.payload.get("agent_session_id", "")),
+                        "transcript_path": str(ev.payload.get("transcript_path", "")),
+                        "from_line": int(ev.payload.get("from_line", 0)),
+                        "to_line": int(ev.payload.get("to_line", 0)),
+                    }
+                ]
+
+            if len(slices) == 1:
+                comment_label = f"{slices[0].get('session_key', '')}:{int(slices[0].get('to_line', 0))}"
+            else:
+                parts = [
+                    f"{s.get('session_key', '')}:{int(s.get('to_line', 0))}"
+                    for s in slices
+                ]
+                comment_label = "batch:" + ",".join(parts)
 
             recent_outbound = self._get_recent_outbound()
             base_prompt = build_prompt(
@@ -2046,7 +2096,7 @@ class HQDaemon:
                 distill_parts.append(f"## 6. Skill Standard Procedure (session-distill)\n{skill_text}")
             distill_parts.append(
                 "## 输出格式约束（必须严格遵守）\n"
-                "- 仅总结 `Event Payload` 中提供的 `turns` 增量切片，不要直接修改 `notes/today.md`（由编排器统一追加）。\n"
+                "- 仅总结 `Event Payload` 中提供的 `turns`（或 `sessions[].turns` 合批）增量切片，不要直接修改 `notes/today.md`（由编排器统一追加）。\n"
                 "- 每条高信号条目使用 `- [DECISION]`、`- [CONTRACT_CHANGE]` 或 `- [WIP]` 开头。\n"
                 "- **无新增高信号条目时只输出单独一行 `NOOP`，不要写任何解释、核对过程或“已跳过写入”等说明。**"
             )
@@ -2062,18 +2112,28 @@ class HQDaemon:
                 today_path = self.hq_dir / "notes" / "today.md"
                 today_path.parent.mkdir(parents=True, exist_ok=True)
                 existing = today_path.read_text(encoding="utf-8") if today_path.exists() else ""
-                entry = f"\n<!-- distill:{skey}:{to_line} -->\n{reply.strip()}\n"
+                entry = f"\n<!-- distill:{comment_label} -->\n{reply.strip()}\n"
                 today_path.write_text(existing.rstrip() + entry, encoding="utf-8")
+                prev_count = int(self.db.get_meta("sessions_since_dream", "0") or "0")
+                self.db.set_meta("sessions_since_dream", str(prev_count + 1), now=now)
 
-            if agent_sid:
-                self.cursors.advance_transcript_cursor(
-                    agent_sid,
-                    new_line=to_line,
-                    transcript_path=tpath,
-                    session_key=skey,
+            for sl in slices:
+                sl_sid = str(sl.get("agent_session_id") or "")
+                if sl_sid:
+                    self.cursors.advance_transcript_cursor(
+                        sl_sid,
+                        new_line=int(sl.get("to_line", 0)),
+                        transcript_path=str(sl.get("transcript_path") or ""),
+                        session_key=str(sl.get("session_key") or ""),
+                    )
+
+            cooldown_min = int(self.config.tuning.distill_cooldown_minutes)
+            if cooldown_min > 0:
+                self.db.set_meta(
+                    "distill_cooldown_until",
+                    str(now + cooldown_min * 60),
+                    now=now,
                 )
-            prev_count = int(self.db.get_meta("sessions_since_dream", "0") or "0")
-            self.db.set_meta("sessions_since_dream", str(prev_count + 1), now=now)
             return
 
         if ev.source == "deferred_resume":
@@ -2274,16 +2334,100 @@ class HQDaemon:
         sections.append("\n".join(guide_lines))
         return "\n\n".join(sections) + "\n", included_names
 
+    def _has_substantive_dream_material(self, ts: int) -> Tuple[bool, List[str]]:
+        """Deterministic 0-LLM gate: return (True, reasons) iff substantive work exists since last successful dream."""
+        _ = ts
+        reasons: List[str] = []
+        last_success_at = int(self.db.get_meta("last_dream_success_at", "0") or "0")
+
+        # 1. Substantive notes/today.md WAL text
+        today_path = self.hq_dir / "notes" / "today.md"
+        try:
+            if today_path.is_file():
+                raw_today = today_path.read_text(encoding="utf-8", errors="replace")
+                if _clean_wal_text(raw_today):
+                    reasons.append("today_wal")
+        except OSError:
+            pass
+
+        # 2. Unconsolidated notes/archive/*.md with substantive body
+        archives = self._collect_unconsolidated_archives(last_success_at)
+        non_empty_archives = [name for name, body in archives if _clean_wal_text(body)]
+        if non_empty_archives:
+            reasons.append(f"archives:{','.join(non_empty_archives[:5])}")
+
+        # 3. sessions_since_dream > 0
+        sessions_since = int(self.db.get_meta("sessions_since_dream", "0") or "0")
+        if sessions_since > 0:
+            reasons.append(f"sessions_since_dream:{sessions_since}")
+
+        # 4. Registered repo default branch latest commit timestamp > last_dream_success_at
+        if last_success_at > 0:
+            repo_names = sorted(
+                set(self.config.repos.keys()) | set(self.config.boundaries.repos.keys())
+            )
+            for repo_name in repo_names:
+                repo_path = self.config.get_repo_path(repo_name)
+                try:
+                    if not (repo_path / ".git").exists():
+                        continue
+                except OSError:
+                    continue
+                if repo_name in self.config.repos and self.config.repos[repo_name].default_branch:
+                    default_branch = self.config.repos[repo_name].default_branch
+                elif (
+                    repo_name in self.config.boundaries.repos
+                    and self.config.boundaries.repos[repo_name].default_branch
+                ):
+                    default_branch = self.config.boundaries.repos[repo_name].default_branch
+                else:
+                    default_branch = "main"
+                out = _run_readonly_git(
+                    repo_path,
+                    ["log", "-1", "--format=%ct", f"refs/heads/{default_branch}"],
+                )
+                if out is None or not out.strip():
+                    out = _run_readonly_git(repo_path, ["log", "-1", "--format=%ct", "HEAD"])
+                if out and out.strip():
+                    try:
+                        commit_ts = int(out.strip().splitlines()[0].strip())
+                    except ValueError:
+                        commit_ts = 0
+                    if commit_ts > last_success_at:
+                        reasons.append(f"repo_commit:{repo_name}:{commit_ts}")
+
+        # 5. Previous dream attempt failed and needs retry
+        last_attempt_at = int(self.db.get_meta("last_dream_attempt_at", "0") or "0")
+        if last_attempt_at > last_success_at:
+            reasons.append(f"retry_failed_dream:{last_attempt_at}")
+
+        return bool(reasons), reasons
+
     def run_dream(
         self,
         now: Optional[int] = None,
         *,
         archive: bool = True,
         record_digest_on_error: bool = True,
+        force: bool = False,
     ) -> DreamResult:
         """Run Dreaming in an ephemeral pane, verify `DREAM_DONE` + memory guard, and optionally archive today.md."""
         ts = int(now if now is not None else time.time())
+        if self.config.tuning.dream_skip_if_idle and not force:
+            has_material, _ = self._has_substantive_dream_material(ts)
+            if not has_material:
+                self.db.set_meta("last_dream_status", "skipped_no_activity", now=ts)
+                return DreamResult(
+                    ok=True,
+                    reply="",
+                    archived=False,
+                    guard_ok=True,
+                    skipped=True,
+                    included_archives=[],
+                )
+
         prompt, included_archives = self._build_dream_prompt(ts)
+        self.db.set_meta("last_dream_attempt_at", str(ts), now=ts)
         try:
             reply = self._run_ephemeral_background_task(
                 prompt,
@@ -2293,6 +2437,7 @@ class HQDaemon:
             )
         except Exception as exc:
             msg = f"夜间记忆整理失败：{exc}"
+            self.db.set_meta("last_dream_status", "failed", now=ts)
             if record_digest_on_error:
                 self.db.add_digest_item(
                     level="alert",
@@ -2313,6 +2458,7 @@ class HQDaemon:
             snippet = " ".join((reply or "").split())[:120]
             detail = f"（回复摘要：{snippet}）" if snippet else "（返回为空）"
             msg = f"夜间记忆整理未输出完成标记 DREAM_DONE，已保留 notes/today.md 未归档{detail}"
+            self.db.set_meta("last_dream_status", "failed", now=ts)
             if record_digest_on_error:
                 self.db.add_digest_item(
                     level="alert",
@@ -2337,6 +2483,7 @@ class HQDaemon:
         if not guard_res.ok:
             reason = "; ".join(guard_res.violations[:5])
             msg = f"夜间记忆整理后 memory_guard 校验失败（已保留 notes/today.md 未归档）：{reason}"
+            self.db.set_meta("last_dream_status", "failed", now=ts)
             if record_digest_on_error:
                 self.db.add_digest_item(
                     level="alert",
@@ -2357,9 +2504,11 @@ class HQDaemon:
         archived = False
         if archive:
             today_path = self.hq_dir / "notes" / "today.md"
+            template_text = "# Today WAL [UNVERIFIED / TODAY ONLY]\n\n"
             if today_path.exists():
-                content = today_path.read_text(encoding="utf-8").strip()
-                if content:
+                raw_today = today_path.read_text(encoding="utf-8")
+                content = raw_today.strip()
+                if _clean_wal_text(content):
                     date_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
                     arch_dir = self.hq_dir / "notes" / "archive"
                     arch_dir.mkdir(parents=True, exist_ok=True)
@@ -2368,13 +2517,13 @@ class HQDaemon:
                     arch_file.write_text(
                         (prev + "\n\n" + content).strip() + "\n", encoding="utf-8"
                     )
-                today_path.write_text(
-                    "# Today WAL [UNVERIFIED / TODAY ONLY]\n\n", encoding="utf-8"
-                )
-                archived = True
+                    archived = True
+                if raw_today != template_text:
+                    today_path.write_text(template_text, encoding="utf-8")
             self.db.set_meta("last_dream_at", str(ts), now=ts)
             self.db.set_meta("sessions_since_dream", "0", now=ts)
 
+        self.db.set_meta("last_dream_status", "ok", now=ts)
         self.db.set_meta("last_dream_success_at", str(ts), now=ts)
         return DreamResult(
             ok=True,
@@ -2387,15 +2536,23 @@ class HQDaemon:
     def run_nightly_pipeline(self, now: Optional[int] = None) -> ArchiveReport:
         """
         Strict serial 3-stage nightly pipeline:
-          Step 0: Force-distill all active/pinned/sealed sessions with unsummarized lines.
-          Step 1: Dreaming (Orient/Gather/Consolidate) & verified archive/clear notes/today.md.
+          Step 0: Force-distill all active/pinned/sealed sessions with unsummarized lines (single batch).
+          Step 1: Dreaming (0-LLM idle gate -> Orient/Gather/Consolidate) & verified archive/clear notes/today.md.
           Step 2: Archive eligible sealed sessions (never pinned or dirty).
         """
         ts = int(now if now is not None else time.time())
 
-        # Step 0: Distill all unsummarized lines
-        scan_distill_candidates(
-            self.db, self.cursors, self.agent_adapter, self.config, now=ts, force_all=True
+        # Step 0: Clear any pending daytime trigger and distill all unsummarized lines in a single batch
+        self.db.delete_meta("distill_dirty")
+        self.db.delete_meta("distill_dirty_reasons")
+        enqueue_batched_distill(
+            self.db,
+            self.cursors,
+            self.agent_adapter,
+            self.config,
+            now=ts,
+            force_all=True,
+            reason="nightly_step0",
         )
         for ev in self.db.claim_next_events(
             limit=50, now=ts, lease_ttl_sec=self.config.tuning.inbox_lease_ttl_sec
@@ -2758,6 +2915,26 @@ class HQDaemon:
         self.db.mark_digest_items_sent(item_ids, now=ts)
         return True
 
+    def _flush_due_distill_trigger(self, now: int) -> int:
+        """Consume pending `distill_dirty` once cooldown has expired and enqueue 1 batched distill event."""
+        if self.db.get_meta("distill_dirty") != "1":
+            return 0
+        cooldown_until = int(self.db.get_meta("distill_cooldown_until", "0") or "0")
+        if now < cooldown_until:
+            return 0
+        reasons = (self.db.get_meta("distill_dirty_reasons") or "").strip()
+        self.db.delete_meta("distill_dirty")
+        self.db.delete_meta("distill_dirty_reasons")
+        return enqueue_batched_distill(
+            self.db,
+            self.cursors,
+            self.agent_adapter,
+            self.config,
+            now=now,
+            force_all=True,
+            reason=reasons,
+        )
+
     def run_once(self, now: Optional[int] = None) -> TickSummary:
         ts = int(now if now is not None else time.time())
         summary = TickSummary()
@@ -2774,11 +2951,12 @@ class HQDaemon:
                 self.config, self.cursors, self.db, terminal_driver=self.terminal_driver, now=ts
             )
         )
-        summary.distill_enqueued = len(
-            scan_distill_candidates(
-                self.db, self.cursors, self.agent_adapter, self.config, now=ts
+        if self.config.tuning.distill_idle_enabled:
+            summary.distill_enqueued += len(
+                scan_distill_candidates(
+                    self.db, self.cursors, self.agent_adapter, self.config, now=ts
+                )
             )
-        )
         scan_pane_blocked(self.db, self.terminal_driver, self.config, now=ts)
         self._reconcile_manual_herdr_bindings(ts)
         for sess in self.db.list_sessions(statuses=["active", "sealed"]):
@@ -2787,6 +2965,7 @@ class HQDaemon:
                     self.db, sess, terminal_driver=self.terminal_driver, now=ts
                 )
         self._seal_idle_general_sessions(ts)
+        summary.distill_enqueued += self._flush_due_distill_trigger(ts)
         summary.timers_fired = self._tick_custom_timers(ts)
         self._wake_waiting_events(ts)
 

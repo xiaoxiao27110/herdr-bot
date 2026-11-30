@@ -423,6 +423,12 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 daemon._ensure_general_session(1000)
                 term.set_pane(GENERAL_PANE_NAME, status="idle")
 
+                # Seed substantive WAL so nightly Dreaming legitimately runs (not skipped by idle gate)
+                (hq_dir / "notes" / "today.md").write_text(
+                    "# Today WAL [UNVERIFIED / TODAY ONLY]\n\n- [DECISION] Nightly closeout activity\n",
+                    encoding="utf-8",
+                )
+
                 # Default general_nightly_reset=True -> nightly pipeline runs dream in ephemeral pane,
                 # does NOT touch general:1's last_active_at (1000), marks due="night", waits 60m quiet, then rotates
                 self.assertTrue(daemon.config.tuning.general_nightly_reset)

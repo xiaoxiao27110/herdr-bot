@@ -436,6 +436,10 @@ class TestCLIAndEdgeCases(unittest.TestCase):
                 )
 
                 # 4. Nightly dreaming failure writes Chinese dream_error digest item
+                (hq_dir / "notes" / "today.md").write_text(
+                    "# Today WAL [UNVERIFIED / TODAY ONLY]\n\n- [WIP] Pending nightly dream check\n",
+                    encoding="utf-8",
+                )
                 term.fail_prompt = True
                 daemon.run_nightly_pipeline(now=2000)
                 dream_items = [

@@ -37,6 +37,7 @@ tuning:
   dream_min_interval_hours: 24
   dream_min_sessions: 5
   dream_force_nightly: true
+  dream_skip_if_idle: true
   digest_cron: "09:30"
   inbox_lease_ttl_sec: 900
   inbox_max_attempts: 3
@@ -51,8 +52,10 @@ tuning:
   general_nightly_reset: true
   general_rotation_quiet_minutes: 60
   transcript_busy_window_sec: 120
+  distill_idle_enabled: false
   distill_idle_minutes: 60
   distill_min_new_turns: 8
+  distill_cooldown_minutes: 30
   dirty_worktree_warn_hours: 48
   git_sync_debounce_minutes: 120
   past_messages_limit: 5

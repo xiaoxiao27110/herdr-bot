@@ -6,10 +6,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlparse
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import time
 
@@ -248,6 +250,31 @@ def _truncate_digest_block(text: str, max_chars: int = 12000) -> str:
 
 _parse_blocked_prompt = parse_blocked_prompt
 
+_MISSING_CONVERSATION_WARN_RE = re.compile(
+    r"""warning:\s*conversation\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)\s+not\s+found""",
+    re.IGNORECASE,
+)
+
+
+def _has_missing_conversation_warning(screen_text: str) -> bool:
+    """Return True when terminal output warns that the requested conversation ID was not found."""
+    return bool(_MISSING_CONVERSATION_WARN_RE.search(screen_text or ""))
+
+
+def _is_unhealthy_pane_failure(exc: Exception, screen_text: str) -> Tuple[bool, str]:
+    """Detect a broken/stalled interactive agent pane that should be recreated and retried once."""
+    screen_lower = (screen_text or "").lower()
+    if "plan model not specified" in screen_lower:
+        return True, "plan_model_not_specified"
+    if "failed to construct executor" in screen_lower:
+        return True, "failed_to_construct_executor"
+    exc_lower = str(exc or "").lower()
+    if "plan model not specified" in exc_lower:
+        return True, "plan_model_not_specified"
+    if "agent_prompt_stalled" in exc_lower:
+        return True, "agent_prompt_stalled"
+    return False, ""
+
 
 def _build_busy_queue_card_text(busy_kind: str, hint: str, count: int) -> str:
     """Format button-less Feishu queuing card text for a busy `#General` batch."""
@@ -430,6 +457,8 @@ class HQDaemon:
         # Retained only for constructor compatibility; daemon never invokes headless CLI runs.
         self.cmd_runner: CmdRunner = cmd_runner or default_cmd_runner
         self._stop_requested = False
+        self._pending_boot_prestart: bool = False
+        self._last_boot_net_check_at: int = 0
         self._ephemeral_panes_used: Set[str] = set()
         self._seen_live_manual_panes: Set[str] = set()
         self._printed_manual_trust_keys: Set[Tuple[str, Tuple[str, ...]]] = set()
@@ -437,6 +466,97 @@ class HQDaemon:
 
     def close(self) -> None:
         self.db.close()
+
+    def _is_startup_network_ready(self) -> bool:
+        """Check whether outbound DNS for the configured external messaging channel is ready."""
+        if self.channel is None:
+            return True
+        chan_name = str(getattr(self.channel, "name", "") or "").strip().lower()
+        cfg_backend = str(getattr(self.config.channel, "backend", "") or "").strip().lower()
+        if chan_name in {"mock", "fake", "local", "none", ""} or cfg_backend in {
+            "none",
+            "mock",
+            "local",
+        }:
+            return True
+
+        sub_channels = getattr(self.channel, "channels", None)
+        active_channels = (
+            list(sub_channels) if isinstance(sub_channels, (list, tuple)) else [self.channel]
+        )
+        active_names = {
+            str(getattr(ch, "name", "") or "").strip().lower() for ch in active_channels
+        }
+
+        hosts_to_check: List[Tuple[str, int]] = []
+        if "feishu" in active_names:
+            api_base = str(self.secrets.get("FEISHU_API_BASE") or "").strip()
+            parsed = urlparse(api_base) if api_base else None
+            host = (parsed.hostname if parsed and parsed.hostname else None) or "open.feishu.cn"
+            port = (parsed.port if parsed and parsed.port else None) or 443
+            hosts_to_check.append((host, port))
+        if "telegram" in active_names:
+            api_base = str(self.secrets.get("TELEGRAM_API_BASE") or "").strip()
+            parsed = urlparse(api_base) if api_base else None
+            host = (parsed.hostname if parsed and parsed.hostname else None) or "api.telegram.org"
+            port = (parsed.port if parsed and parsed.port else None) or 443
+            hosts_to_check.append((host, port))
+
+        if not hosts_to_check:
+            return True
+
+        for host, port in hosts_to_check:
+            try:
+                socket.getaddrinfo(host, port)
+            except OSError:
+                return False
+        return True
+
+    def _prestart_boot_panes(self, now: Optional[int] = None) -> None:
+        try:
+            if now is None:
+                self._ensure_general_pane()
+            else:
+                self._ensure_general_pane(now=now)
+        except Exception as exc:
+            print(
+                f"[hq-daemon] warn: failed to pre-start {GENERAL_PANE_NAME}: {exc}",
+                flush=True,
+            )
+
+        try:
+            if now is None:
+                self._restore_manual_herdr_sessions()
+            else:
+                self._restore_manual_herdr_sessions(now=now)
+        except Exception as exc:
+            print(
+                f"[hq-daemon] warn: failed to restore manual Herdr sessions: {exc}",
+                flush=True,
+            )
+
+    def _capture_pane_text(self, pane_name: str, lines: int = 80) -> str:
+        """Best-effort pane screen capture for unhealthy-pane diagnosis."""
+        capture_fn = getattr(self.terminal_driver, "capture_pane", None)
+        if callable(capture_fn):
+            try:
+                captured = str(capture_fn(pane_name) or "")
+                if captured:
+                    return captured
+            except Exception:
+                pass
+        try:
+            text = str(self.terminal_driver.read_pane(pane_name, lines=lines) or "")
+            if text:
+                return text
+        except Exception:
+            pass
+        try:
+            return str(
+                self.terminal_driver.read_visible_pane(pane_name, lines=min(lines, 40)) or ""
+            )
+        except Exception:
+            return ""
 
     def _hook_bin_path(self) -> str:
         return self.config.local.bin_overrides.get(
@@ -1746,24 +1866,66 @@ class HQDaemon:
                 offset_before = self.agent_adapter.count_transcript_lines(str(tpath_before))
             except OSError:
                 offset_before = 0
-        self.db.record_dispatch(skey, agent_sid, delivery_prompt, now=now)
-        self.db.set_meta(f"last_input_origin:{skey}", "daemon", now=now)
-        self.db.delete_meta(f"pending_approval_reply:{skey}")
-        self.db.delete_meta(f"last_reply:{skey}")
-        self.db.delete_meta(f"last_reply_pane:{pane_name}")
-        self.db.set_meta(f"daemon_waiting:{skey}", "1", now=now)
-        self.db.set_meta(f"daemon_waiting_pane:{pane_name}", "1", now=now)
         blocked = False
+        retried = False
+        fallback_reply = ""
         try:
-            fallback_reply = self.terminal_driver.prompt_agent(
-                pane_name, delivery_prompt, wait=wait
-            )
-        except AgentBlockedError:
-            blocked = True
-            self.db.set_meta(f"pending_approval_reply:{skey}", "1", now=now)
-            self.db.set_meta(f"last_input_origin:{skey}", "daemon", now=now)
-            self._ensure_pane_approval_card(session, pane_name, now=now)
-            return "⏸️ 需要审批，请点击下方审批卡片确认"
+            while True:
+                self.db.record_dispatch(skey, agent_sid, delivery_prompt, now=now)
+                self.db.set_meta(f"last_input_origin:{skey}", "daemon", now=now)
+                self.db.delete_meta(f"pending_approval_reply:{skey}")
+                self.db.delete_meta(f"last_reply:{skey}")
+                self.db.delete_meta(f"last_reply_pane:{pane_name}")
+                self.db.set_meta(f"daemon_waiting:{skey}", "1", now=now)
+                self.db.set_meta(f"daemon_waiting_pane:{pane_name}", "1", now=now)
+                try:
+                    fallback_reply = self.terminal_driver.prompt_agent(
+                        pane_name, delivery_prompt, wait=wait
+                    )
+                    break
+                except AgentBlockedError:
+                    blocked = True
+                    self.db.set_meta(f"pending_approval_reply:{skey}", "1", now=now)
+                    self.db.set_meta(f"last_input_origin:{skey}", "daemon", now=now)
+                    self._ensure_pane_approval_card(session, pane_name, now=now)
+                    return "⏸️ 需要审批，请点击下方审批卡片确认"
+                except Exception as exc:
+                    if retried:
+                        raise
+                    screen_text = self._capture_pane_text(pane_name)
+                    unhealthy, reason = _is_unhealthy_pane_failure(exc, screen_text)
+                    if not unhealthy:
+                        raise
+                    retried = True
+                    print(
+                        f"[hq-daemon] warn: pane {pane_name} unhealthy ({reason}); "
+                        "recreating pane and retrying once",
+                        flush=True,
+                    )
+                    if _has_missing_conversation_warning(screen_text):
+                        self.db.update_session(
+                            skey,
+                            agent_session_id=None,
+                            transcript_path=None,
+                            reply_line_offset=0,
+                        )
+                        session["agent_session_id"] = None
+                        session["transcript_path"] = None
+                        session["reply_line_offset"] = 0
+                        agent_sid = None
+                        tpath_before = None
+                        offset_before = 0
+                    self.db.delete_meta(f"daemon_waiting_pane:{pane_name}")
+                    try:
+                        self.terminal_driver.kill_pane(pane_name)
+                    except Exception:
+                        pass
+                    pane_name = self._ensure_session_pane(
+                        session, cwd=target_cwd, effort=effort
+                    )
+                    fresh_after = self.db.get_session(skey)
+                    if fresh_after is not None:
+                        agent_sid = fresh_after.get("agent_session_id")
         finally:
             self.db.delete_meta(f"daemon_waiting:{skey}")
             self.db.delete_meta(f"daemon_waiting_pane:{pane_name}")
@@ -2942,6 +3104,12 @@ class HQDaemon:
         self.config.reload_if_changed()
         self.db.expire_deferred_actions(now=ts)
 
+        if self._pending_boot_prestart and (ts - self._last_boot_net_check_at) >= 15:
+            self._last_boot_net_check_at = ts
+            if self._is_startup_network_ready():
+                self._prestart_boot_panes(now=ts)
+                self._pending_boot_prestart = False
+
         if self.channel is not None:
             for msg in self.channel.poll_updates(timeout=1):
                 self._handle_inbound(msg, ts)
@@ -3165,21 +3333,15 @@ class HQDaemon:
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
 
-        try:
-            self._ensure_general_pane()
-        except Exception as exc:
+        if self._is_startup_network_ready():
+            self._prestart_boot_panes()
+        else:
             print(
-                f"[hq-daemon] warn: failed to pre-start {GENERAL_PANE_NAME}: {exc}",
+                "[hq-daemon] info: network not ready at boot; "
+                "deferring agent pane pre-start until network recovers",
                 flush=True,
             )
-
-        try:
-            self._restore_manual_herdr_sessions()
-        except Exception as exc:
-            print(
-                f"[hq-daemon] warn: failed to restore manual Herdr sessions: {exc}",
-                flush=True,
-            )
+            self._pending_boot_prestart = True
 
         try:
             while not self._stop_requested:

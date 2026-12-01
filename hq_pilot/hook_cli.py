@@ -81,6 +81,47 @@ def _transcript_has_user_input(adapter: CodingAgentAdapter, tpath: str) -> bool:
     return any(t.role == "user" and t.text.strip() for t in turns)
 
 
+def _is_transcript_missing(tpath: Optional[str]) -> bool:
+    raw = str(tpath or "").strip()
+    if not raw:
+        return True
+    try:
+        return not Path(raw).exists()
+    except OSError:
+        return True
+
+
+def _stop_transcript_matches_daemon_dispatch(
+    adapter: CodingAgentAdapter,
+    db: HQDatabase,
+    *,
+    transcript_path: str,
+    session_key: str,
+    old_agent_session_id: Optional[str],
+) -> bool:
+    raw_tpath = str(transcript_path or "").strip()
+    if not raw_tpath:
+        return False
+    p = Path(raw_tpath)
+    try:
+        if not p.exists():
+            return False
+        turns, _ = adapter.read_transcript_slice(str(p), from_line=0)
+    except OSError:
+        return False
+    user_msgs = [t.text for t in turns if t.role == "user" and t.text.strip()]
+    if not user_msgs:
+        return False
+    cleaned_last_user = _extract_user_request_text(user_msgs[-1])
+    if not cleaned_last_user:
+        return False
+    return db.is_daemon_dispatch(
+        text=cleaned_last_user,
+        session_key=session_key,
+        agent_session_id=old_agent_session_id,
+    )
+
+
 def handle_hook_event(
     agent_name: Optional[str],
     payload: Dict[str, Any],
@@ -212,11 +253,37 @@ def handle_hook_event(
                 and sess.get("agent_session_id")
                 and str(sess["agent_session_id"]) != agent_sid
             ):
-                return {
-                    "status": "ignored",
-                    "reason": "subagent_session_mismatch",
-                    "event": event.raw_event_name,
-                }
+                skey_existing = str(sess["session_key"])
+                old_sid = str(sess.get("agent_session_id") or "") or None
+                allow_top_level_rebind = _is_transcript_missing(
+                    sess.get("transcript_path")
+                ) and (
+                    (event.kind == "user_prompt" and has_user_prompt)
+                    or (
+                        event.kind == "stop"
+                        and _stop_transcript_matches_daemon_dispatch(
+                            adapter,
+                            db,
+                            transcript_path=transcript_path,
+                            session_key=skey_existing,
+                            old_agent_session_id=old_sid,
+                        )
+                    )
+                )
+                if allow_top_level_rebind:
+                    rebind_updates: Dict[str, Any] = {
+                        "agent_session_id": agent_sid,
+                        "transcript_path": transcript_path or None,
+                        "reply_line_offset": 0,
+                    }
+                    db.update_session(skey_existing, **rebind_updates)
+                    sess = db.get_session(skey_existing) or {**sess, **rebind_updates}
+                else:
+                    return {
+                        "status": "ignored",
+                        "reason": "subagent_session_mismatch",
+                        "event": event.raw_event_name,
+                    }
         if sess is None and agent_sid:
             sess = db.get_session_by_agent_id(agent_sid)
         if (

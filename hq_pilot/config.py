@@ -263,6 +263,78 @@ def _read_yaml_file(path: Path) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _config_home() -> Path:
+    raw = (os.environ.get("HERDR_BOT_CONFIG_HOME") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg:
+        return Path(xdg).expanduser()
+    return Path.home() / ".config"
+
+
+def get_default_hq_file() -> Path:
+    """Return the path storing the remembered default HQ workspace directory."""
+    return _config_home() / "herdr-bot" / "default_hq"
+
+
+def get_default_hq_dir() -> Optional[Path]:
+    """Read the remembered default HQ workspace path, or None if unset."""
+    cfg_file = get_default_hq_file()
+    if not cfg_file.is_file():
+        return None
+    try:
+        raw = cfg_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def set_default_hq_dir(hq_dir: str | Path) -> Path:
+    """Persist `hq_dir` as the default HQ workspace in `<config_home>/herdr-bot/default_hq`."""
+    resolved = Path(hq_dir).expanduser().resolve()
+    cfg_file = get_default_hq_file()
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(f"{resolved}\n", encoding="utf-8")
+    return resolved
+
+
+def ensure_default_hq_dir(hq_dir: str | Path, *, overwrite: bool = False) -> Optional[Path]:
+    """Remember `hq_dir` if no valid default workspace is currently stored (or when `overwrite=True`)."""
+    try:
+        if not overwrite:
+            existing = get_default_hq_dir()
+            if existing is not None and (existing / "hq.yaml").is_file():
+                return existing
+        return set_default_hq_dir(hq_dir)
+    except OSError:
+        return None
+
+
+def resolve_hq_dir(explicit: Optional[str] = None) -> Path:
+    """Resolve HQ workspace directory using priority:
+    1. explicit `--hq-dir`
+    2. `HQ_DIR` environment variable
+    3. current directory `.` if `./hq.yaml` exists
+    4. remembered default HQ workspace if it exists and contains `hq.yaml`
+    5. fallback `Path(".")`
+    """
+    if explicit is not None and str(explicit).strip():
+        return Path(str(explicit).strip()).expanduser().resolve()
+    env_dir = (os.environ.get("HQ_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    cwd_path = Path(".")
+    if (cwd_path / "hq.yaml").is_file():
+        return cwd_path.resolve()
+    saved = get_default_hq_dir()
+    if saved is not None and (saved / "hq.yaml").is_file():
+        return saved
+    return cwd_path
+
+
 def load_secrets_env(hq_dir: Path) -> Dict[str, str]:
     secrets_path = hq_dir / ".hq" / "secrets.env"
     result: Dict[str, str] = {}

@@ -311,8 +311,20 @@ class TestHerdrBotPolish(unittest.TestCase):
         )
         self.assertEqual(res_hb.returncode, 0, msg=res_hb.stderr)
         self.assertIn("usage: herdr-bot", res_hb.stdout)
-        self.assertIn("setup", res_hb.stdout)
-        self.assertIn("seal", res_hb.stdout)
+        for core_cmd in ("status", "start", "stop", "restart", "logs", "retry", "use"):
+            self.assertIn(core_cmd, res_hb.stdout)
+        self.assertNotIn("alias: hq", res_hb.stdout)
+
+        # Hidden legacy/advanced commands remain directly invocable
+        for hidden_cmd in ("setup", "seal"):
+            res_hidden = subprocess.run(
+                [str(REPO_ROOT / "bin" / "herdr-bot"), hidden_cmd, "--help"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res_hidden.returncode, 0, msg=res_hidden.stderr)
 
         res_hq = subprocess.run(
             [str(REPO_ROOT / "bin" / "hq"), "--help"],
@@ -322,7 +334,7 @@ class TestHerdrBotPolish(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res_hq.returncode, 0, msg=res_hq.stderr)
-        self.assertIn("usage: hq", res_hq.stdout)
+        self.assertIn("usage: herdr-bot", res_hq.stdout)
 
         sh_check = subprocess.run(
             ["sh", "-n", str(REPO_ROOT / "install.sh")],

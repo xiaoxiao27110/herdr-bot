@@ -10,10 +10,10 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from hq_pilot.agents.registry import get_agent_adapter
-from hq_pilot.config import HQConfig, load_config
+from hq_pilot.config import HQConfig, ensure_default_hq_dir, load_config, resolve_hq_dir
 
 
 _SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
@@ -195,15 +195,96 @@ def _run_cmd(cmd: List[str]) -> subprocess.CompletedProcess[str]:
         )
 
 
-def cmd_service_install(args: argparse.Namespace) -> int:
+def service_unit_exists(name: str = "herdr-bot", user_home: Optional[Path] = None) -> bool:
+    return _systemd_user_unit_path(name, user_home=user_home).is_file()
+
+
+def get_systemd_service_state(
+    name: str = "herdr-bot",
+    user_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Query `systemd --user` state for `<name>.service` without raising on missing systemd."""
+    svc_name = normalize_service_name(name)
+    unit_filename = f"{svc_name}.service"
+    unit_path = _systemd_user_unit_path(svc_name, user_home=user_home)
+    installed = unit_path.is_file()
+    res = _run_cmd(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            unit_filename,
+            "--property=LoadState,ActiveState,SubState,MainPID",
+            "--no-pager",
+        ]
+    )
+    if res.returncode != 0:
+        return {
+            "name": svc_name,
+            "unit_path": unit_path,
+            "installed": installed,
+            "active": False,
+            "load_state": "unknown",
+            "active_state": "unavailable",
+            "sub_state": "",
+            "main_pid": 0,
+            "error": (res.stderr or res.stdout or "").strip(),
+        }
+    props: Dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    active_state = props.get("ActiveState", "unknown")
+    load_state = props.get("LoadState", "unknown")
+    sub_state = props.get("SubState", "")
     try:
-        svc_name = normalize_service_name(args.name)
+        main_pid = int(props.get("MainPID", "0") or "0")
+    except ValueError:
+        main_pid = 0
+    return {
+        "name": svc_name,
+        "unit_path": unit_path,
+        "installed": installed or load_state == "loaded",
+        "active": active_state == "active",
+        "load_state": load_state,
+        "active_state": active_state,
+        "sub_state": sub_state,
+        "main_pid": main_pid,
+        "error": "",
+    }
+
+
+def start_systemd_service(name: str = "herdr-bot") -> subprocess.CompletedProcess[str]:
+    svc_name = normalize_service_name(name)
+    return _run_cmd(["systemctl", "--user", "start", f"{svc_name}.service"])
+
+
+def stop_systemd_service(name: str = "herdr-bot") -> subprocess.CompletedProcess[str]:
+    svc_name = normalize_service_name(name)
+    return _run_cmd(["systemctl", "--user", "stop", f"{svc_name}.service"])
+
+
+def restart_systemd_service(name: str = "herdr-bot") -> subprocess.CompletedProcess[str]:
+    svc_name = normalize_service_name(name)
+    return _run_cmd(["systemctl", "--user", "restart", f"{svc_name}.service"])
+
+
+def install_systemd_service(
+    hq_dir: str | Path,
+    *,
+    name: str = "herdr-bot",
+    render_only: bool = False,
+) -> int:
+    try:
+        svc_name = normalize_service_name(name)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
-    unit_text = render_systemd_unit(args.hq_dir)
-    if args.render_only:
+    resolved_hq = Path(hq_dir).expanduser().resolve()
+    unit_text = render_systemd_unit(resolved_hq)
+    if render_only:
         sys.stdout.write(unit_text)
         return 0
 
@@ -226,6 +307,8 @@ def cmd_service_install(args: argparse.Namespace) -> int:
         return enable_res.returncode or 1
     print(f"Enabled and started {unit_filename}")
 
+    ensure_default_hq_dir(resolved_hq, overwrite=True)
+
     current_user = getpass.getuser()
     linger_res = _run_cmd(["loginctl", "enable-linger", current_user])
     if linger_res.returncode == 0:
@@ -238,6 +321,49 @@ def cmd_service_install(args: argparse.Namespace) -> int:
             f"To allow boot-time startup before login, ask an administrator to run: "
             f"sudo loginctl enable-linger {current_user}"
         )
+    return 0
+
+
+def cmd_service_install(args: argparse.Namespace) -> int:
+    hq_dir = resolve_hq_dir(getattr(args, "hq_dir", None))
+    return install_systemd_service(
+        hq_dir,
+        name=args.name,
+        render_only=bool(args.render_only),
+    )
+
+
+def cmd_service_start(args: argparse.Namespace) -> int:
+    try:
+        svc_name = normalize_service_name(args.name)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    unit_filename = f"{svc_name}.service"
+    res = start_systemd_service(svc_name)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "start failed").strip()
+        print(f"Error: systemctl --user start {unit_filename} failed: {err}", file=sys.stderr)
+        return res.returncode or 1
+    print(f"Started {unit_filename}")
+    return 0
+
+
+def cmd_service_stop(args: argparse.Namespace) -> int:
+    try:
+        svc_name = normalize_service_name(args.name)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    unit_filename = f"{svc_name}.service"
+    res = stop_systemd_service(svc_name)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "stop failed").strip()
+        print(f"Error: systemctl --user stop {unit_filename} failed: {err}", file=sys.stderr)
+        return res.returncode or 1
+    print(f"Stopped {unit_filename}")
     return 0
 
 
@@ -302,18 +428,24 @@ def cmd_service_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
-def register_service_subparser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    sp_svc = sub.add_parser(
-        "service",
-        help="Manage systemd --user background service for auto-start on boot",
-    )
+def register_service_subparser(
+    sub: argparse._SubParsersAction,  # type: ignore[type-arg]
+    *,
+    hidden: bool = True,
+) -> None:
+    svc_kwargs: Dict[str, Any] = {
+        "description": "Manage systemd --user background service for auto-start on boot",
+    }
+    if not hidden:
+        svc_kwargs["help"] = svc_kwargs["description"]
+    sp_svc = sub.add_parser("service", **svc_kwargs)
     svc_sub = sp_svc.add_subparsers(dest="service_action", required=True)
 
     sp_install = svc_sub.add_parser(
         "install",
         help="Install and enable systemd --user service unit",
     )
-    sp_install.add_argument("--hq-dir", default=".", help="Target HQ workspace directory")
+    sp_install.add_argument("--hq-dir", default=None, help="Target HQ workspace directory")
     sp_install.add_argument("--name", default="herdr-bot", help="Systemd service name")
     sp_install.add_argument(
         "--render-only",
@@ -321,6 +453,14 @@ def register_service_subparser(sub: argparse._SubParsersAction) -> None:  # type
         help="Print generated unit file to stdout without installing",
     )
     sp_install.set_defaults(func=cmd_service_install)
+
+    sp_start = svc_sub.add_parser("start", help="Start systemd --user service")
+    sp_start.add_argument("--name", default="herdr-bot", help="Systemd service name")
+    sp_start.set_defaults(func=cmd_service_start)
+
+    sp_stop = svc_sub.add_parser("stop", help="Stop systemd --user service")
+    sp_stop.add_argument("--name", default="herdr-bot", help="Systemd service name")
+    sp_stop.set_defaults(func=cmd_service_stop)
 
     sp_status = svc_sub.add_parser("status", help="Show systemd --user service status")
     sp_status.add_argument("--name", default="herdr-bot", help="Systemd service name")

@@ -13,7 +13,13 @@ import yaml
 
 from hq_pilot.agents.base import detect_executable_bin
 from hq_pilot.agents.registry import get_agent_adapter, list_agent_backends
-from hq_pilot.config import TuningConfig, _parse_bool, _read_yaml_file, load_secrets_env
+from hq_pilot.config import (
+    TuningConfig,
+    _parse_bool,
+    _read_yaml_file,
+    ensure_default_hq_dir,
+    load_secrets_env,
+)
 from hq_pilot.guards import run_memory_guard
 
 InputFn = Callable[[str], str]
@@ -490,6 +496,7 @@ def run_setup(
         auto_trust=auto_trust_project,
     )
 
+    ensure_default_hq_dir(hq_dir)
     print(f"Configured herdr-bot workspace at {hq_dir}")
     print(f"  - Config:  {hq_dir / 'hq.yaml'} (agent={agent_backend}, channel={channel}, repos={len(repo_meta)})")
     print(f"  - Local:   {local_yaml_path} (python={python_bin}, {agent_tool_name}={agent_bin or 'NOT FOUND'}, herdr={herdr_bin or 'NOT FOUND'})")
@@ -516,11 +523,17 @@ def run_setup(
     return 0
 
 
-def register_setup_subparser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    sp = sub.add_parser(
-        "setup",
-        help="Interactive or non-interactive onboarding wizard for herdr-bot",
-    )
+def register_setup_subparser(
+    sub: argparse._SubParsersAction,  # type: ignore[type-arg]
+    *,
+    hidden: bool = True,
+) -> None:
+    setup_kwargs: Dict[str, Any] = {
+        "description": "Interactive or non-interactive onboarding wizard for herdr-bot",
+    }
+    if not hidden:
+        setup_kwargs["help"] = setup_kwargs["description"]
+    sp = sub.add_parser("setup", **setup_kwargs)
     sp.add_argument("--hq-dir", default=None, help="Target HQ workspace directory")
     sp.add_argument("--project-name", default=None, help="Project name written to hq.yaml")
     sp.add_argument(

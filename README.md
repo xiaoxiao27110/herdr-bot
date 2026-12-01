@@ -57,7 +57,7 @@
 ## 2 步极速上手
 
 ```bash
-# 1. 安装（自动检查 agy / herdr，注册 herdr-bot 与短别名 hq）
+# 1. 安装（自动检查 agy / herdr，注册 herdr-bot 命令）
 git clone https://github.com/xiaoxiao27110/herdr-bot.git
 cd herdr-bot
 ./install.sh
@@ -69,10 +69,11 @@ herdr-bot setup
 启动常驻服务（推荐）与随时介入现场：
 
 ```bash
-# 安装为 systemd --user 开机自启服务（含重启无感自愈，重启服务不断开 Herdr 面板）
-herdr-bot service install --hq-dir ~/herdr-hq
+# 启动常驻服务（未安装 systemd --user unit 时自动安装，并记住默认 HQ 工作区）
+herdr-bot start --hq-dir ~/herdr-hq
 
-# 随时打开 Herdr TUI 查看现场或直接介入对话
+# 随时一屏查看运行状态，或打开 Herdr TUI 直接介入对话
+herdr-bot status
 herdr
 ```
 
@@ -97,18 +98,29 @@ herdr-bot setup --non-interactive \
 
 ## 常用命令
 
+设置默认工作区后（`herdr-bot use <dir>`，或在 `setup` / `start` 时自动记住），在任意目录执行以下 7 个日常命令均可省略 `--hq-dir`：
+
 | 命令 | 说明 |
 | --- | --- |
-| `herdr-bot setup` | 初始化工作区、托管仓库与消息通道 |
-| `herdr-bot service install / status / restart` | 管理开机自启常驻服务 |
-| `herdr-bot dream --hq-dir <dir> [--no-archive]` | 手动执行一次夜间记忆整理（`--no-archive` 仅晋升不归档 `today.md`） |
-| `herdr-bot digest --hq-dir <dir>` | 手动生成并推送「每日研发晨报」 |
-| `herdr-bot status --hq-dir <dir>` | 查看总管与各任务面板状态 |
-| `herdr-bot task spawn <repo> <slug> "<需求>"` | 按需开启独立 Git Worktree 与 Herdr 任务面板 |
-| `herdr-bot seal / resume <id>` | 静默封口任务面板 / 原地复活已归档会话 |
-| `herdr-bot timer set / list / cancel` | 管理一次性或周期性自主跟进闹钟 |
-| `herdr-bot config list / set <key> <val>` | 热调整换新阈值、免打扰时段等调优参数 |
-| `herdr-bot guard / doctor --hq-dir <dir>` | 校验记忆体积边界 / 自检本机运行环境 |
+| `herdr-bot status` | 一屏健康总览（daemon、消息通道、`hq-general` 面板、失败收件箱、记忆流水线与会话列表） |
+| `herdr-bot start [--foreground]` | 启动后台常驻服务（未安装时自动安装 systemd user service；`--foreground` 前台运行） |
+| `herdr-bot stop [--all]` | 停止后台服务（`--all` 连同 `hq-general` 托管面板一起关闭） |
+| `herdr-bot restart [--reset] [--retry]` | 智能自救重启（自动检测并重建异常 `hq-general` 面板；`--reset` 强制重建；`--retry` 顺带重放失败消息） |
+| `herdr-bot logs [-n 50] [-f]` | 查看后台运行日志（优先读取 `.hq/daemon.log`，支持 `-f` 实时跟踪） |
+| `herdr-bot retry [--id ID] [--hours 24]` | 一键重放近期失败（`dead`）的收件箱消息 |
+| `herdr-bot use [dir]` | 查看或切换默认 HQ 工作区（保存于 `~/.config/herdr-bot/default_hq`） |
+
+<details>
+<summary><b>更多进阶与内部命令（全部保持兼容）</b></summary>
+
+- `herdr-bot setup`：初始化工作区、托管仓库与消息通道
+- `herdr-bot dream [--no-archive]` / `herdr-bot digest`：手动触发夜间记忆整理或每日研发晨报
+- `herdr-bot task spawn <repo> <slug> "<需求>"` / `herdr-bot seal <id>` / `herdr-bot resume <id>`：管理 `#Topic` 独立 Worktree 任务与归档恢复
+- `herdr-bot timer set / list / cancel`：管理一次性或周期性自主跟进闹钟
+- `herdr-bot config list / set <key> <val>`：热调整换新阈值、免打扰时段等调优参数
+- `herdr-bot guard` / `herdr-bot doctor` / `herdr-bot service install|status|restart|uninstall`：记忆体积守卫、环境自检与底层 systemd 管理
+
+</details>
 
 ---
 

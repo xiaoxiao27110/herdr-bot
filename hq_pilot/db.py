@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 import hashlib
 import json
 import sqlite3
@@ -153,6 +153,27 @@ def normalize_input_hash(text: str) -> str:
     """Compute canonical SHA-256 fingerprint of normalized prompt/input text."""
     normalized = " ".join((text or "").strip().split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def summarize_event_payload(source: str, payload: Dict[str, Any], max_len: int = 80) -> str:
+    """Build a concise single-line summary string from an inbox event payload."""
+    raw = ""
+    if isinstance(payload, dict):
+        for key in ("text", "reason", "message", "summary", "commit", "session_key"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                raw = val
+                break
+        if not raw:
+            raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    else:
+        raw = str(payload or "")
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        cleaned = f"({source})"
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(1, max_len - 1)].rstrip() + "…"
 
 
 @dataclass
@@ -542,6 +563,146 @@ class HQDatabase:
             """
         ).fetchone()
         return row is not None
+
+    def count_events_by_status(
+        self,
+        statuses: Optional[Sequence[str]] = None,
+        source: Optional[str] = None,
+    ) -> Dict[str, int]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(str(s) for s in statuses)
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT status, COUNT(*) AS cnt FROM events {where_sql} GROUP BY status",
+            tuple(params),
+        ).fetchall()
+        counts = {str(s): 0 for s in (statuses or ())}
+        for r in rows:
+            counts[str(r["status"])] = int(r["cnt"])
+        return counts
+
+    def list_recent_dead_events(
+        self,
+        source: Optional[str] = None,
+        since_ts: int = 0,
+        limit: int = 20,
+    ) -> List[EventRow]:
+        clauses = ["status = 'dead'"]
+        params: List[Any] = []
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
+        if since_ts > 0:
+            clauses.append("created_at >= ?")
+            params.append(int(since_ts))
+        where_sql = " AND ".join(clauses)
+        params.append(max(1, int(limit)))
+        rows = self.conn.execute(
+            f"""
+            SELECT * FROM events
+            WHERE {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        ).fetchall()
+        return [
+            EventRow(
+                id=int(r["id"]),
+                source=str(r["source"]),
+                dedupe_key=str(r["dedupe_key"]),
+                priority=int(r["priority"]),
+                available_at=int(r["available_at"]),
+                payload=json.loads(r["payload_json"]),
+                status=str(r["status"]),
+                lease_until=int(r["lease_until"] or 0),
+                attempts=int(r["attempts"]),
+                created_at=int(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def requeue_dead_events(
+        self,
+        event_ids: Optional[Sequence[int]] = None,
+        source: Optional[str] = "channel",
+        since_ts: int = 0,
+        now: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Reset matching dead (or specified dead/failed) events to pending with attempts=0."""
+        ts = int(now if now is not None else time.time())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if event_ids is not None:
+                ids = [int(i) for i in event_ids]
+                if not ids:
+                    self.conn.execute("COMMIT")
+                    return []
+                placeholders = ",".join("?" for _ in ids)
+                rows = self.conn.execute(
+                    f"""
+                    SELECT * FROM events
+                    WHERE id IN ({placeholders}) AND status IN ('dead', 'failed')
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    tuple(ids),
+                ).fetchall()
+            else:
+                clauses = ["status = 'dead'"]
+                params: List[Any] = []
+                if source:
+                    clauses.append("source = ?")
+                    params.append(source)
+                if since_ts > 0:
+                    clauses.append("created_at >= ?")
+                    params.append(int(since_ts))
+                where_sql = " AND ".join(clauses)
+                rows = self.conn.execute(
+                    f"""
+                    SELECT * FROM events
+                    WHERE {where_sql}
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    tuple(params),
+                ).fetchall()
+
+            matched_ids = [int(r["id"]) for r in rows]
+            if matched_ids:
+                placeholders = ",".join("?" for _ in matched_ids)
+                self.conn.execute(
+                    f"""
+                    UPDATE events
+                    SET status = 'pending', attempts = 0, lease_until = 0, available_at = ?
+                    WHERE id IN ({placeholders})
+                    """,
+                    (ts, *matched_ids),
+                )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+        requeued: List[Dict[str, Any]] = []
+        for r in rows:
+            payload = json.loads(r["payload_json"])
+            src = str(r["source"])
+            requeued.append(
+                {
+                    "id": int(r["id"]),
+                    "source": src,
+                    "created_at": int(r["created_at"]),
+                    "payload": payload,
+                    "summary": summarize_event_payload(src, payload),
+                }
+            )
+        return requeued
 
     # ------------------------------------------------------------------
     # Sessions (4-state: active | sealed | pinned | archived)

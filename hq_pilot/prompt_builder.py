@@ -46,7 +46,9 @@ GENERAL_ORCHESTRATION_GUIDE = """## 0.5 #General & #Topic Collaboration Guide
   静默封口（更新任务状态为 `sealed`，worktree 保留至夜间安全归档）。
 - **自主定时唤醒**：需稍后跟进或定期巡检时，可设定一次性或周期性闹钟：
   `herdr-bot timer set --in 15m --reason "<跟进原因>" --hq-dir "$HQ_DIR"`
-  （支持 `--at` / `--every`，以及 `timer list` / `timer cancel <id>`）。"""
+  （支持 `--at` / `--every`，以及 `timer list` / `timer cancel <id>`）。
+- **单仓 vs 跨仓记忆作用域**：仅针对单一业务仓的静态事实或流程规则归属 `<repo>/AGENTS.md`（用户纠正单仓规则时直接修改该仓 `AGENTS.md`，不在 HQ Memory 双写）；跨仓契约/决策、在途任务及全仓通用偏好归属 `$HQ_DIR`（如 `memory/user-notes.md`、`memory/decisions.md`）。
+- **显式/隐式写入门禁**：仅当用户明确表达跨会话持久意图（如“记住 / 以后都 / 每次都 / 严禁再 / 写进记忆”）时，当场落盘到对应文件并在回复末尾确认一句（`已记入长期偏好：…；如仅限本次请告知`）；普通临时指示严禁直接写入长期记忆。"""
 
 
 def _read_optional(path: Path) -> str:
@@ -120,7 +122,11 @@ def build_prompt(
     if user_notes_path.is_file() or has_user_notes_dir:
         user_notes_text = _read_optional(user_notes_path).rstrip() if user_notes_path.is_file() else ""
         user_notes_lines = user_notes_text.splitlines()
-        if user_notes_path.is_file() and len(user_notes_lines) <= 40 and not has_user_notes_dir:
+        if (
+            user_notes_path.is_file()
+            and len(user_notes_lines) <= config.tuning.user_notes_max_lines
+            and not has_user_notes_dir
+        ):
             sections.append("## 1.5 User Notes\n" + (user_notes_text or "(empty)"))
         else:
             sections.append(

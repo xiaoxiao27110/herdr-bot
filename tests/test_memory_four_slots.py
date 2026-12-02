@@ -77,7 +77,7 @@ class TestMemoryFourSlots(unittest.TestCase):
             hq_main(["init", str(hq_dir)])
             cfg = load_config(hq_dir)
 
-            # <= 40 lines & no memory/user-notes/ subdir -> inline directly
+            # <= user_notes_max_lines (default 60) & no memory/user-notes/ subdir -> inline directly
             notes_path = hq_dir / "memory" / "user-notes.md"
             notes_path.write_text(
                 "# User Notes\n\n## Role & Context\n- Platform engineer\n",
@@ -87,14 +87,22 @@ class TestMemoryFourSlots(unittest.TestCase):
             self.assertIn("## 1.5 User Notes\n# User Notes", prompt_inline)
             self.assertIn("- Platform engineer", prompt_inline)
 
-            # > 40 lines -> index pointer only
-            long_lines = ["# User Notes"] + [f"- item {i}" for i in range(1, 45)]
+            # Exactly 60 lines (== user_notes_max_lines) -> still inlined directly
+            exact_lines = ["# User Notes"] + [f"- item {i}" for i in range(1, 60)]
+            self.assertEqual(len(exact_lines), cfg.tuning.user_notes_max_lines)
+            notes_path.write_text("\n".join(exact_lines) + "\n", encoding="utf-8")
+            prompt_exact = build_prompt(hq_dir, cfg, {"text": "hi"})
+            self.assertIn("## 1.5 User Notes\n# User Notes", prompt_exact)
+            self.assertIn("- item 59", prompt_exact)
+
+            # > user_notes_max_lines (65 > 60) -> index pointer only
+            long_lines = ["# User Notes"] + [f"- item {i}" for i in range(1, 65)]
             notes_path.write_text("\n".join(long_lines) + "\n", encoding="utf-8")
             prompt_long = build_prompt(hq_dir, cfg, {"text": "hi"})
-            self.assertIn("## 1.5 User Notes\nSee `memory/user-notes.md` (45 lines)", prompt_long)
-            self.assertNotIn("- item 44", prompt_long)
+            self.assertIn("## 1.5 User Notes\nSee `memory/user-notes.md` (65 lines)", prompt_long)
+            self.assertNotIn("- item 64", prompt_long)
 
-            # <= 40 lines but memory/user-notes/ directory exists -> index pointer only
+            # <= user_notes_max_lines but memory/user-notes/ directory exists -> index pointer only
             notes_path.write_text("# User Notes\n- short\n", encoding="utf-8")
             (hq_dir / "memory" / "user-notes").mkdir(parents=True, exist_ok=True)
             prompt_dir = build_prompt(hq_dir, cfg, {"text": "hi"})

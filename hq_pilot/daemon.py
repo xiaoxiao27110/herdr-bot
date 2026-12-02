@@ -47,6 +47,7 @@ OUTBOX_BACKOFF_SCHEDULE = [10, 30, 120, 300, 600]
 DIGEST_CATEGORY_LABELS: Dict[str, str] = {
     "dead_event": "失败事件",
     "dream_error": "夜间整理异常",
+    "handbook_drift": "仓库手册对账提醒",
     "outbox_dead": "外发投递失败",
     "dirty_worktree": "脏工作区提醒",
     "dirty_stale": "滞留脏工作区",
@@ -87,6 +88,79 @@ def _load_builtin_skill(skill_name: str, skills_root: Optional[Path] = None) -> 
 
 
 _DREAM_DONE_LINE_RE = re.compile(r"^[`*\s]*DREAM_DONE(?:\s*[:：].*)?[`*\s]*$")
+_HANDBOOK_DRIFT_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*{1,2})?HANDBOOK_DRIFT(?:\*{1,2})?\s*[:：]\s*(.+?)\s*$"
+)
+_SCREEN_SECRET_RES = (
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "sk-***"),
+    (re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{20,}\b"), "<redacted-token>"),
+    (
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*)\S+"
+        ),
+        r"\1***",
+    ),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-]{8,}"), r"\1***"),
+)
+
+
+def _discover_repo_handbooks(config: HQConfig) -> List[Tuple[str, Path]]:
+    """Discover existing root AGENTS.md / CLAUDE.md files across registered repositories."""
+    found: List[Tuple[str, Path]] = []
+    repo_names = sorted(set(config.repos.keys()) | set(config.boundaries.repos.keys()))
+    for repo_name in repo_names:
+        try:
+            repo_path = config.get_repo_path(repo_name)
+            if not repo_path.is_dir():
+                continue
+            for fname in ("AGENTS.md", "CLAUDE.md"):
+                candidate = repo_path / fname
+                if candidate.is_file():
+                    found.append((repo_name, candidate))
+        except OSError:
+            continue
+    return found
+
+
+def _extract_handbook_drift_alerts(
+    reply: str, *, max_len: int = 240, max_items: int = 20
+) -> List[str]:
+    """Extract deduplicated, length-bounded `HANDBOOK_DRIFT: ...` alerts from Dreaming reply."""
+    alerts: List[str] = []
+    seen: set[str] = set()
+    for raw_line in (reply or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("`") and line.endswith("`") and line.count("`") == 2:
+            line = line[1:-1].strip()
+        m = _HANDBOOK_DRIFT_LINE_RE.match(line)
+        if not m:
+            continue
+        detail = " ".join(m.group(1).strip().split())
+        if not detail:
+            continue
+        if len(detail) > max_len:
+            detail = detail[: max(1, max_len - 3)].rstrip() + "..."
+        if detail in seen:
+            continue
+        seen.add(detail)
+        alerts.append(detail)
+        if len(alerts) >= max_items:
+            break
+    return alerts
+
+
+def _summarize_pane_screen(screen_text: str, max_chars: int = 180) -> str:
+    """Compress and redact pane screen output for concise diagnostic logging."""
+    compact = " ".join((screen_text or "").split())
+    if not compact:
+        return ""
+    for pat, repl in _SCREEN_SECRET_RES:
+        compact = pat.sub(repl, compact)
+    if len(compact) > max_chars:
+        compact = compact[: max(1, max_chars - 3)].rstrip() + "..."
+    return compact
 
 
 def _has_dream_done_marker(reply: str) -> bool:
@@ -111,7 +185,7 @@ _NOOP_DISTILL_ANYWHERE_RE = re.compile(
     re.IGNORECASE,
 )
 _DISTILL_ITEM_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s*`?\[[^\]\n]+\]`?(?!\()|`?\[(?:DECISION|CONTRACT_CHANGE|WIP)\b)",
+    r"^\s*(?:(?:[-*]\s*)?`?\[(?:DECISION|CONTRACT_CHANGE|WIP|PREF|REF)\b|[-*]\s*`?\[[^\]\n]+\]`?(?!\())",
     re.IGNORECASE,
 )
 _DISTILL_COMMENT_LINE_RE = re.compile(r"^\s*<!--\s*distill:[^>]*-->\s*$")
@@ -1685,10 +1759,9 @@ class HQDaemon:
         effort: str,
         now: int,
         tag: str = "bg",
+        retry_delay_sec: float = 2.0,
     ) -> str:
         """Run a background task in a disposable `hq-bg-*` pane and close it immediately."""
-        pane_name = self._allocate_ephemeral_pane_name(tag=tag, now=now)
-        reply_key = f"ephemeral_reply:{pane_name}"
         effective_prompt = (
             prompt
             if prompt.lstrip().startswith("## 执行契约（一次性后台 Worker")
@@ -1715,35 +1788,64 @@ class HQDaemon:
             permission_mode=self.config.agent.permission_mode,
         )
 
-        self.db.delete_meta(reply_key)
-        try:
-            self.terminal_driver.start_agent(
-                name=pane_name,
-                cwd=self.hq_dir,
-                kind=self.agent_adapter.name,
-                agent_args=[*interactive_cmd[1:], *trust_args],
-                env={
-                    "HQ_DIR": str(self.hq_dir),
-                    "HQ_EPHEMERAL": "1",
-                    "HQ_EPHEMERAL_REPLY_KEY": reply_key,
-                },
-            )
-            fallback_reply = self.terminal_driver.prompt_agent(
-                pane_name, delivery_prompt, wait=True
-            )
-            hook_reply = self.db.get_meta(reply_key)
-            if hook_reply and hook_reply.strip():
-                return hook_reply.strip()
-            return (fallback_reply or "").strip()
-        finally:
+        retried = False
+        while True:
+            pane_name = self._allocate_ephemeral_pane_name(tag=tag, now=now)
+            reply_key = f"ephemeral_reply:{pane_name}"
             self.db.delete_meta(reply_key)
+            should_retry = False
             try:
-                self.terminal_driver.kill_pane(pane_name)
-            except Exception as exc:
-                print(
-                    f"[hq-daemon] warn: failed to close ephemeral pane {pane_name}: {exc}",
-                    flush=True,
+                self.terminal_driver.start_agent(
+                    name=pane_name,
+                    cwd=self.hq_dir,
+                    kind=self.agent_adapter.name,
+                    agent_args=[*interactive_cmd[1:], *trust_args],
+                    env={
+                        "HQ_DIR": str(self.hq_dir),
+                        "HQ_EPHEMERAL": "1",
+                        "HQ_EPHEMERAL_REPLY_KEY": reply_key,
+                    },
                 )
+                try:
+                    fallback_reply = self.terminal_driver.prompt_agent(
+                        pane_name, delivery_prompt, wait=True
+                    )
+                except Exception as exc:
+                    screen_text = self._capture_pane_text(pane_name)
+                    screen_summary = _summarize_pane_screen(screen_text, max_chars=180)
+                    unhealthy, reason = _is_unhealthy_pane_failure(exc, screen_text)
+                    if not retried and unhealthy:
+                        retried = True
+                        should_retry = True
+                        screen_note = f" [screen: {screen_summary}]" if screen_summary else ""
+                        print(
+                            f"[hq-daemon] warn: ephemeral pane {pane_name} unhealthy "
+                            f"({reason}){screen_note}; recreating pane and retrying once",
+                            flush=True,
+                        )
+                    else:
+                        if isinstance(exc, AgentBlockedError):
+                            raise
+                        if screen_summary:
+                            raise RuntimeError(f"{exc} [screen: {screen_summary}]") from exc
+                        raise
+                if not should_retry:
+                    hook_reply = self.db.get_meta(reply_key)
+                    if hook_reply and hook_reply.strip():
+                        return hook_reply.strip()
+                    return (fallback_reply or "").strip()
+            finally:
+                self.db.delete_meta(reply_key)
+                try:
+                    self.terminal_driver.kill_pane(pane_name)
+                except Exception as exc:
+                    print(
+                        f"[hq-daemon] warn: failed to close ephemeral pane {pane_name}: {exc}",
+                        flush=True,
+                    )
+
+            if should_retry and retry_delay_sec > 0:
+                time.sleep(retry_delay_sec)
 
     def _ensure_pane_approval_card(
         self,
@@ -2259,7 +2361,8 @@ class HQDaemon:
             distill_parts.append(
                 "## 输出格式约束（必须严格遵守）\n"
                 "- 仅总结 `Event Payload` 中提供的 `turns`（或 `sessions[].turns` 合批）增量切片，不要直接修改 `notes/today.md`（由编排器统一追加）。\n"
-                "- 每条高信号条目使用 `- [DECISION]`、`- [CONTRACT_CHANGE]` 或 `- [WIP]` 开头。\n"
+                "- 每条高信号条目使用以下 5 类标签之一开头：`- [DECISION]`、`- [CONTRACT_CHANGE]`（附 `<repo>@<sha>` 或 `<repo>:<relpath>`）、`- [WIP]`、`- [PREF] (<global|repo>|<explicit|implicit>)` 或 `- [REF]`。\n"
+                "- 其中 `[PREF]` 必须明确标注作用域与信号强度（如 `(global|explicit)`、`(global|implicit)`、`(<repo>|explicit)`）：仅当用户明确表达跨会话持久偏好或纠错时标 `explicit`，随口提及标 `implicit`。\n"
                 "- **无新增高信号条目时只输出单独一行 `NOOP`，不要写任何解释、核对过程或“已跳过写入”等说明。**"
             )
             prompt = "\n\n".join(distill_parts) + "\n"
@@ -2466,6 +2569,24 @@ class HQDaemon:
                 "## 6. Unconsolidated Archive Notes (`notes/archive/`)\n(none)"
             )
 
+        handbooks = _discover_repo_handbooks(self.config)
+        if handbooks:
+            handbook_lines = [
+                f"- `{rname}`: `{hpath}`（逻辑路径 `{rname}:{hpath.name}`）"
+                for rname, hpath in handbooks
+            ]
+            sections.append(
+                "## 6.5 Registered Repo Handbooks (Read-Only Reference)\n"
+                "以下为已注册业务仓根目录手册（**严禁修改业务仓文件**，仅在出现单仓 `[PREF]` 或规则纠错时按需只读核对）：\n"
+                + "\n".join(handbook_lines)
+            )
+        else:
+            sections.append(
+                "## 6.5 Registered Repo Handbooks (Read-Only Reference)\n"
+                "(none)\n"
+                "（**严禁修改业务仓文件**，仅在出现单仓 `[PREF]` 或规则纠错时按需只读核对。）"
+            )
+
         skill_text = _load_builtin_skill("dream-consolidate")
         guide_lines: List[str] = [
             "## 7. Dream Consolidate Standard Procedure & Completion Contract",
@@ -2478,15 +2599,22 @@ class HQDaemon:
                     "",
                 ]
             )
+        user_notes_limit = self.config.tuning.user_notes_max_lines
         guide_lines.extend(
             [
                 "### 本轮执行分工与验收要求（必须严格遵守）",
                 "1. **你负责亲自完成 Phase 1~3（Orient / Gather / Consolidate）**：",
-                "   - 通读入口索引、`memory/decisions.md`、`memory/contracts/*.md`、`tasks/active-wip.md`、`memory/user-notes.md`，对照各已注册仓库的真实代码与 `git log` / `git show`，逐条核验 `notes/today.md` 与上方全部待整理归档文件。",
-                "   - 直接修改并落盘：`memory/decisions.md`（使用「规则 / 验证方式 / Why Not」三元组）、`memory/contracts/*.md`（使用 `<repo>:<relpath>` 逻辑路径）、`tasks/active-wip.md`（划掉已完成项、保留在途项），必要时更新 `memory/user-notes.md`。",
+                "   - **Phase 1 (Orient)**：必须通读入口索引、`memory/decisions.md`、`memory/contracts/*.md`、`tasks/active-wip.md` 与 `memory/user-notes.md`，并通览 `notes/today.md` 与上方全部待整理归档文件。",
+                "   - **Phase 2 (Gather — 分流核验 + 低通滤波)**：",
+                "     - `[DECISION]` / `[CONTRACT_CHANGE]` / `[WIP]` 必须有真实代码或 `git commit` 佐证，未落地的口头探讨或临时 workaround 不晋升；",
+                "     - `[PREF]` / `[REF]` 以用户表达为准（不要求 git 佐证），但执行**滞后低通滤波**：标记为 `explicit` 或明确纠错的直接晋升；标记为 `implicit`（随口提及）的首次不晋升，仅在 `notes/archive/` + `notes/today.md` 中跨会话复现 `>= 2` 次时才晋升。",
+                "   - **Phase 3 (Consolidate — 固定容量水池 + 原地合并 + 单仓手册只读对账)**：",
+                "     - 直接修改并落盘：`memory/decisions.md`（使用「规则 / 验证方式 / Why Not」三元组）、`memory/contracts/*.md`（使用 `<repo>:<relpath>` 逻辑路径）、`tasks/active-wip.md`（划掉已完成项、保留在途项）与 `memory/user-notes.md`；",
+                f"     - 写入 `memory/user-notes.md` / `memory/decisions.md` 时**原地合并覆写同主题旧条，严禁盲目追加**；`memory/user-notes.md` 为固定容量水池（上限 `{user_notes_limit}` 行），逼近上限时主动淘汰或合并陈旧条目并通过 `herdr-bot guard` 校验；",
+                "     - 对单仓 `[PREF]` 或规则纠错，只读核对上方对应 `<repo>/AGENTS.md`（或 `CLAUDE.md`）：若已包含则不双写进 `memory/user-notes.md`；若冲突或漏同步，**严禁修改业务仓文件**，只需在最终回复中单独输出一行 `HANDBOOK_DRIFT: <repo>:<file>:<line> <简明冲突/漏改说明>`。",
                 "   - 保持入口索引文件精简，不得超过 `index_max_lines` / `index_max_bytes` 预算。",
                 "2. **Phase 4 的归档与清零由编排器负责**：**严禁修改或清空 `notes/today.md`，也严禁修改或删除 `notes/archive/` 下的任何文件**。",
-                f"3. **落盘后自检**：运行 `herdr-bot guard --hq-dir \"{self.hq_dir}\"` 确认校验通过（若仅报 `notes/today.md` 超行可忽略，其余如索引超限或 `<repo>:<relpath>` 断链必须当场修复后复检）。",
+                f"3. **落盘后自检**：运行 `herdr-bot guard --hq-dir \"{self.hq_dir}\"` 确认校验通过（若仅报 `notes/today.md` 超行可忽略，其余如索引超限、`memory/user-notes.md` 超行或 `<repo>:<relpath>` 断链必须当场修复后复检）。",
                 "4. **完成标记（硬性要求）**：在最终回复的**最后一行**严格单独输出：",
                 "   - 完成晋升/更新时：`DREAM_DONE`",
                 "   - 经核验确认无需任何晋升改动时：`DREAM_DONE: no-op <简短原因>`",
@@ -2684,6 +2812,14 @@ class HQDaemon:
                     today_path.write_text(template_text, encoding="utf-8")
             self.db.set_meta("last_dream_at", str(ts), now=ts)
             self.db.set_meta("sessions_since_dream", "0", now=ts)
+
+        for drift_msg in _extract_handbook_drift_alerts(reply):
+            self.db.add_digest_item(
+                level="alert",
+                category="handbook_drift",
+                message=drift_msg,
+                now=ts,
+            )
 
         self.db.set_meta("last_dream_status", "ok", now=ts)
         self.db.set_meta("last_dream_success_at", str(ts), now=ts)

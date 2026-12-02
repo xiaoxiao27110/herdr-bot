@@ -15,6 +15,7 @@ class TestConfigAndTuning(unittest.TestCase):
         self.assertEqual(t.index_max_lines, 200)
         self.assertEqual(t.index_max_bytes, 25600)
         self.assertEqual(t.today_wal_max_lines, 60)
+        self.assertEqual(t.user_notes_max_lines, 60)
         self.assertEqual(t.dream_cron, "23:30")
         self.assertEqual(t.dream_min_interval_hours, 24)
         self.assertEqual(t.dream_min_sessions, 5)
@@ -100,6 +101,10 @@ class TestConfigAndTuning(unittest.TestCase):
                 hq_main(["config", "set", "dream_skip_if_idle", "false", "--hq-dir", str(hq_dir)]),
                 0,
             )
+            self.assertEqual(
+                hq_main(["config", "set", "user_notes_max_lines", "80", "--hq-dir", str(hq_dir)]),
+                0,
+            )
             self.assertTrue(cfg.reload_if_changed())
             self.assertEqual(cfg.tuning.commit_debounce_sec, 120)
             self.assertFalse(cfg.tuning.dream_force_nightly)
@@ -109,6 +114,7 @@ class TestConfigAndTuning(unittest.TestCase):
             self.assertTrue(cfg.tuning.distill_idle_enabled)
             self.assertEqual(cfg.tuning.distill_cooldown_minutes, 45)
             self.assertFalse(cfg.tuning.dream_skip_if_idle)
+            self.assertEqual(cfg.tuning.user_notes_max_lines, 80)
 
             with self.assertRaises(ValueError):
                 update_tuning_value(hq_dir, "commit_debounce_sec", "not-an-int")

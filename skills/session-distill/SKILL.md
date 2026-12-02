@@ -15,9 +15,11 @@ Triggered on a zero-idle-burn leading-edge + cooldown-batching model across `act
 
 ## Output Rules
 - Summarize ONLY the provided `turns` slice (`[from_line .. to_line]`) — or each entry in `sessions[].turns` when batched.
-- Emit at most 3 high-signal tag types:
+- Emit at most 5 high-signal tag types:
   - `[DECISION]` — architectural or implementation decision with rationale
-  - `[CONTRACT_CHANGE]` — cross-repo interface change referencing `<repo>@<sha>` or `<repo>:<relpath>`
+  - `[CONTRACT_CHANGE]` — cross-repo interface/field contract change referencing `<repo>@<sha>` or `<repo>:<relpath>`
   - `[WIP]` — unfinished cross-repo task or blocker
+  - `[PREF]` — user preference, collaboration style, or correction; MUST annotate scope and signal strength: `[PREF] (global|explicit)`, `[PREF] (global|implicit)`, or `[PREF] (<repo>|explicit)` / `[PREF] (<repo>|implicit)` (use `explicit` only for explicit durable requests such as "remember / always / never again" or direct corrections; use `implicit` for passing mentions)
+  - `[REF]` — external pointer that cannot be inferred from code (environments, dashboards, test hosts, doc links)
 - Overwrite same-topic entries in `notes/today.md` rather than appending duplicates.
-- If the slice contains only routine chatter/status with no new `[DECISION]`/`[CONTRACT_CHANGE]`/`[WIP]`, output a single line `NOOP` with no extra explanation.
+- If the slice contains only routine chatter/status with no new `[DECISION]`/`[CONTRACT_CHANGE]`/`[WIP]`/`[PREF]`/`[REF]`, output a single line `NOOP` with no extra explanation.

@@ -48,6 +48,14 @@ def run_memory_guard(
                 f"notes/today.md exceeds max lines: {len(t_lines)} > {cfg.tuning.today_wal_max_lines}"
             )
 
+    user_notes_path = root / "memory" / "user-notes.md"
+    if user_notes_path.exists():
+        u_lines = user_notes_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(u_lines) > cfg.tuning.user_notes_max_lines:
+            violations.append(
+                f"memory/user-notes.md exceeds max lines: {len(u_lines)} > {cfg.tuning.user_notes_max_lines}"
+            )
+
     known_repos = set(cfg.repos.keys()) | set(cfg.boundaries.repos.keys())
     if known_repos:
         repo_alt = "|".join(re.escape(r) for r in sorted(known_repos))

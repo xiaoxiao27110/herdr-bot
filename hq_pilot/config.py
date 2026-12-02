@@ -13,6 +13,7 @@ TUNING_DESCRIPTIONS: Dict[str, str] = {
     "index_max_lines": "Max lines allowed in index file (e.g. AGENTS.md)",
     "index_max_bytes": "Max bytes allowed in index file (25 KB default)",
     "today_wal_max_lines": "Max lines allowed in notes/today.md WAL hot buffer",
+    "user_notes_max_lines": "Max lines allowed in memory/user-notes.md fixed-capacity preference pool",
     "dream_cron": "Nightly 3-stage closeout, dreaming & archiving time (HH:MM)",
     "dream_min_interval_hours": "Auto-Dream minimum interval gate in hours",
     "dream_min_sessions": "Auto-Dream minimum sessions gate",
@@ -50,6 +51,7 @@ class TuningConfig:
     index_max_lines: int = 200
     index_max_bytes: int = 25600
     today_wal_max_lines: int = 60
+    user_notes_max_lines: int = 60
     dream_cron: str = "23:30"
     dream_min_interval_hours: int = 24
     dream_min_sessions: int = 5

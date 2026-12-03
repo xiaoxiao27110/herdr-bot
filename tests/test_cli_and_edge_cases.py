@@ -145,11 +145,22 @@ class TestCLIAndEdgeCases(unittest.TestCase):
                 self.assertEqual(daemon.db.get_meta("general_rotation_due"), "size")
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "active")
 
-                # After 30m continuous quiet -> rotates with handoff summary to general:2
+                # After 30m continuous quiet -> rotates with silent on-screen handoff card to general:2
+                sent_before_rot = len(ch.sent)
                 s_rot = daemon.run_once(now=1000 + 30 * 60)
                 self.assertTrue(s_rot.general_rotated)
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "sealed")
                 self.assertEqual(daemon.db.get_session("general:2")["status"], "active")
+                self.assertEqual(daemon.db.get_session("general:2")["turn_count"], 0)
+                self.assertIsNone(daemon.db.get_meta("general_handoff_pending"))
+                self.assertEqual(daemon.db.get_meta("handoff_only:general:2"), "1")
+                self.assertEqual(len(ch.sent), sent_before_rot)
+
+                # With general_handoff_render_on_screen=False -> pure /new keeps general_handoff_pending="1"
+                update_tuning_value(hq_dir, "general_handoff_render_on_screen", "false")
+                daemon.config.reload_if_changed()
+                self.assertTrue(daemon.rotate_general_session(now=1000 + 31 * 60, force=True, reason="size"))
+                self.assertEqual(daemon.db.get_session("general:3")["status"], "active")
                 self.assertEqual(daemon.db.get_meta("general_handoff_pending"), "1")
             finally:
                 daemon.close()

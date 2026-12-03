@@ -53,6 +53,8 @@ tuning:
   general_rotate_quiet_minutes: 30
   general_nightly_reset: true
   general_rotation_quiet_minutes: 60
+  # Render a silent on-screen handoff summary card in #General right after /new rotation (no channel push)
+  general_handoff_render_on_screen: true
   transcript_busy_window_sec: 120
   distill_idle_enabled: false
   distill_idle_minutes: 60

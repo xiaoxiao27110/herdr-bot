@@ -712,6 +712,13 @@ class HQDaemon:
                 return
 
         # Single-window Feishu routing: ignore `msg.thread_id`, always route to `#General`
+        for s in self.db.list_sessions(statuses=["active", "pinned"]):
+            if s.get("track") in GENERAL_TRACKS:
+                gkey = str(s["session_key"])
+                if self.db.get_meta(f"handoff_only:{gkey}") == "1":
+                    self.db.delete_meta(f"handoff_only:{gkey}")
+                break
+
         msg_uid = msg.message_id or f"{now}:{msg.update_id}"
         self.db.enqueue_event(
             source="channel",
@@ -1167,9 +1174,104 @@ class HQDaemon:
     def _build_general_handoff_summary(
         self, current: Dict[str, Any], now: int
     ) -> str:
-        """Build a concise handoff summary before rotating `#General`."""
-        _ = now
+        """Build a concise deterministic handoff summary before rotating `#General`."""
         lines: List[str] = []
+
+        def _clip(text: str, limit: int = 180) -> str:
+            clean = " ".join(text.split())
+            if len(clean) > limit:
+                return clean[: limit - 3] + "..."
+            return clean
+
+        def _format_bullet(text: str) -> str:
+            clipped = _clip(text, 180)
+            if clipped.startswith(("- ", "* ", "#")):
+                return clipped
+            return f"- {clipped}"
+
+        # 1. 昨日/当日研发推进: notes/today.md (cleaned) -> fallback to today/yesterday archive
+        progress_lines: List[str] = []
+        cleaned_progress = ""
+        today_path = self.hq_dir / "notes" / "today.md"
+        try:
+            if today_path.is_file():
+                cleaned_progress = _clean_wal_text(
+                    today_path.read_text(encoding="utf-8", errors="replace")
+                )
+        except OSError:
+            cleaned_progress = ""
+
+        if not cleaned_progress:
+            try:
+                dt = datetime.fromtimestamp(now)
+            except (OverflowError, OSError, ValueError):
+                dt = datetime.now()
+            candidate_dates = [
+                dt.strftime("%Y-%m-%d"),
+                (dt - timedelta(days=1)).strftime("%Y-%m-%d"),
+            ]
+            for dstr in candidate_dates:
+                arch_path = self.hq_dir / "notes" / "archive" / f"{dstr}.md"
+                try:
+                    if arch_path.is_file():
+                        cleaned_arch = _clean_wal_text(
+                            arch_path.read_text(encoding="utf-8", errors="replace")
+                        )
+                        if cleaned_arch:
+                            cleaned_progress = cleaned_arch
+                            break
+                except OSError:
+                    continue
+
+        if cleaned_progress:
+            for raw_ln in cleaned_progress.splitlines():
+                stripped = raw_ln.strip()
+                if not stripped:
+                    continue
+                progress_lines.append(_format_bullet(stripped))
+                if len(progress_lines) >= 12:
+                    break
+
+        if progress_lines:
+            lines.append("### 昨日/当日研发推进")
+            lines.extend(progress_lines)
+
+        # 2. 当前在途任务: tasks/active-wip.md (non-heading lines, up to 12) + active/pinned #Topic panes
+        wip_lines: List[str] = []
+        wip_path = self.hq_dir / "tasks" / "active-wip.md"
+        try:
+            if wip_path.is_file():
+                raw_wip = wip_path.read_text(encoding="utf-8", errors="replace")
+                for raw_ln in raw_wip.splitlines():
+                    stripped = raw_ln.strip()
+                    if (
+                        not stripped
+                        or stripped.startswith("#")
+                        or _HTML_COMMENT_LINE_RE.match(stripped)
+                    ):
+                        continue
+                    wip_lines.append(_format_bullet(stripped))
+                    if len(wip_lines) >= 12:
+                        break
+        except OSError:
+            pass
+
+        active_topics = [
+            s
+            for s in self.db.list_sessions(statuses=["active", "pinned"])
+            if s.get("track") in TOPIC_TRACKS
+        ]
+        if wip_lines or active_topics:
+            lines.append("### 当前在途任务")
+            lines.extend(wip_lines)
+            for tsess in active_topics[:6]:
+                lines.append(
+                    f"- [Topic] `{tsess['session_key']}` | 面板 `{tsess.get('pane_name') or '-'}` "
+                    f"| 分支 `{tsess.get('branch_name') or '-'}` | 状态 `{tsess['status']}`"
+                )
+
+        # 3. 上一轮总管会话最近上下文 (turns[-4:] or recent outbound fallback)
+        has_recent_context = False
         tpath = current.get("transcript_path")
         if tpath:
             try:
@@ -1177,51 +1279,102 @@ class HQDaemon:
                     turns, _ = self.agent_adapter.read_transcript_slice(str(tpath), from_line=0)
                     recent_turns = turns[-4:]
                     if recent_turns:
+                        has_recent_context = True
                         lines.append("### 上一轮总管会话最近上下文")
                         for t in recent_turns:
                             role_label = "用户" if t.role == "user" else "总管"
-                            clean = " ".join(t.text.split())
-                            if len(clean) > 180:
-                                clean = clean[:177] + "..."
-                            lines.append(f"- {role_label}：{clean}")
+                            lines.append(f"- {role_label}：{_clip(t.text, 180)}")
             except OSError:
                 pass
 
-        if not lines:
+        if not has_recent_context:
             recent_out = self._get_recent_outbound()[-3:]
             if recent_out:
-                lines.append("### 最近已向用户汇报的结论")
-                for m in recent_out:
-                    clean = " ".join(str(m.get("text") or "").split())
-                    if clean:
-                        if len(clean) > 180:
-                            clean = clean[:177] + "..."
-                        lines.append(f"- {clean}")
+                clean_out = [_clip(str(m.get("text") or ""), 180) for m in recent_out]
+                clean_out = [c for c in clean_out if c]
+                if clean_out:
+                    lines.append("### 最近已向用户汇报的结论")
+                    for c in clean_out:
+                        lines.append(f"- {c}")
 
-        active_topics = [
-            s
-            for s in self.db.list_sessions(statuses=["active", "pinned"])
-            if s.get("track") in TOPIC_TRACKS
-        ]
-        if active_topics:
-            lines.append("### 当前在途独立 Topic 任务")
-            for tsess in active_topics[:6]:
-                lines.append(
-                    f"- `{tsess['session_key']}` | 面板 `{tsess.get('pane_name') or '-'}` "
-                    f"| 分支 `{tsess.get('branch_name') or '-'}` | 状态 `{tsess['status']}`"
-                )
-
+        # 4. 当前待触发定时器
         active_timers = self.db.list_timers(statuses=["active"])
         if active_timers:
             lines.append("### 当前待触发定时器")
             for tm in active_timers[:6]:
+                reason_clipped = _clip(str(tm.get("reason") or ""), 160)
                 lines.append(
-                    f"- timer#{tm['id']} ({tm['kind']}, next={tm['next_fire_at']}): {tm['reason']}"
+                    f"- timer#{tm['id']} ({tm['kind']}, next={tm['next_fire_at']}): {reason_clipped}"
                 )
 
         if not lines:
             lines.append("- 上一轮会话已正常收口，详见 `notes/` 与 `tasks/active-wip.md`。")
         return "\n".join(lines)
+
+    def _is_general_session_empty_for_rotation(self, session: Dict[str, Any]) -> bool:
+        """Return True when `#General` has had no real user dialogue since last rotation."""
+        if int(session.get("turn_count") or 0) > 0:
+            return False
+        skey = str(session["session_key"])
+        if self.db.get_meta(f"handoff_only:{skey}") == "1":
+            return True
+        if not session.get("transcript_path") and self._get_transcript_size_bytes(session) == 0:
+            return True
+        return False
+
+    def _render_general_handoff_on_screen(
+        self,
+        new_sess: Dict[str, Any],
+        pane_name: str,
+        handoff_summary: str,
+        norm_reason: str,
+        now: int,
+    ) -> bool:
+        """Silently render a handoff summary card on the fresh `#General` screen (never push to channel)."""
+        new_key = str(new_sess["session_key"])
+        if self.terminal_driver.name == "herdr":
+            time.sleep(1.5)
+
+        reason_label = (
+            "夜间例行清理" if norm_reason in {"night", "1", ""} else "上下文轮换"
+        )
+        summary_body = (handoff_summary or "").strip() or (
+            "- 上一轮会话已正常收口，详见 `notes/` 与 `tasks/active-wip.md`。"
+        )
+        delivery_prompt = (
+            f"[系统交接展示 | {reason_label}后首屏]\n"
+            "请严格基于下方提供的交接摘要，直接输出一段精炼的简体中文「上轮工作交接状态」，"
+            "供用户打开终端时一眼掌握现场。\n"
+            "输出请包含以下三节（简洁扼要，无内容则写「暂无」）：\n"
+            "一、上轮/昨日推进\n"
+            "二、当前在途任务\n"
+            "三、待办与衔接点\n"
+            "硬性要求：严禁调用工具、严禁修改文件、严禁派生子 Agent，直接输出最终文本即可。\n\n"
+            f"{summary_body}"
+        )
+
+        self.db.set_meta(f"daemon_waiting:{new_key}", "1", now=now)
+        self.db.set_meta(f"daemon_waiting_pane:{pane_name}", "1", now=now)
+        self.db.set_meta(f"last_input_origin:{new_key}", "local_tty", now=now)
+        try:
+            self.terminal_driver.prompt_agent(pane_name, delivery_prompt, wait=True)
+        except Exception as exc:
+            print(
+                f"[hq-daemon] warn: failed to render handoff card on {pane_name}: {exc}",
+                flush=True,
+            )
+            return False
+        finally:
+            self.db.delete_meta(f"daemon_waiting:{new_key}")
+            self.db.delete_meta(f"daemon_waiting_pane:{pane_name}")
+            self.db.delete_meta(f"last_reply:{new_key}")
+            self.db.delete_meta(f"last_reply_pane:{pane_name}")
+            self.db.delete_meta(f"last_input_origin:{new_key}")
+
+        self.db.delete_meta("general_handoff_pending")
+        self.db.update_session(new_key, turn_count=0)
+        self.db.set_meta(f"handoff_only:{new_key}", "1", now=now)
+        return True
 
     def rotate_general_session(
         self, now: int, force: bool = False, reason: str = "night"
@@ -1278,12 +1431,14 @@ class HQDaemon:
         self.db.delete_meta(f"blocked_approval_card:{skey}")
         self.db.delete_meta(f"blocked_last_resolved:{skey}")
         self.db.delete_meta(f"current_work_hint:{skey}")
+        self.db.delete_meta(f"handoff_only:{skey}")
 
         new_sess = self._create_next_general_session(now)
         new_key = str(new_sess["session_key"])
         self.db.migrate_session_timers(skey, new_key)
         self.db.delete_meta(f"last_reply:{new_key}")
         self.db.delete_meta(f"last_input_origin:{new_key}")
+        self.db.delete_meta(f"handoff_only:{new_key}")
 
         norm_reason = "size" if reason == "size" else "night"
         self.db.set_meta("general_handoff_summary", handoff_summary, now=now)
@@ -1292,6 +1447,15 @@ class HQDaemon:
         self.db.set_meta("general_rotation_notice_pending", norm_reason, now=now)
         self.db.delete_meta("general_rotation_due")
         request_distill_trigger(self.db, reason=f"rotate:{skey}", now=now)
+
+        if pane_is_live and self.config.tuning.general_handoff_render_on_screen:
+            self._render_general_handoff_on_screen(
+                new_sess,
+                pane_name,
+                handoff_summary,
+                norm_reason,
+                now,
+            )
         return True
 
     def _maybe_run_due_general_rotation(self, now: int) -> bool:
@@ -1321,6 +1485,10 @@ class HQDaemon:
         else:
             quiet_min = int(self.config.tuning.general_rotation_quiet_minutes)
             rot_reason = "night"
+
+        if rot_reason == "night" and self._is_general_session_empty_for_rotation(current):
+            self.db.delete_meta("general_rotation_due")
+            return False
 
         quiet_sec = max(0, quiet_min) * 60
         last_act = max(
@@ -1356,6 +1524,12 @@ class HQDaemon:
                     self.db.set_meta("general_rotation_due", "size", now=now)
 
             if idle_exceeded and not self.db.has_queued_channel_events():
+                skey = str(s["session_key"])
+                if (
+                    int(s.get("turn_count") or 0) <= 0
+                    and self.db.get_meta(f"handoff_only:{skey}") == "1"
+                ):
+                    continue
                 self.rotate_general_session(now, force=False, reason="night")
                 break
 
@@ -1973,6 +2147,8 @@ class HQDaemon:
         fallback_reply = ""
         try:
             while True:
+                if self.db.get_meta(f"handoff_only:{skey}") == "1":
+                    self.db.delete_meta(f"handoff_only:{skey}")
                 self.db.record_dispatch(skey, agent_sid, delivery_prompt, now=now)
                 self.db.set_meta(f"last_input_origin:{skey}", "daemon", now=now)
                 self.db.delete_meta(f"pending_approval_reply:{skey}")

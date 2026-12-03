@@ -34,6 +34,7 @@ class TestConfigAndTuning(unittest.TestCase):
         self.assertEqual(t.general_rotate_quiet_minutes, 30)
         self.assertTrue(t.general_nightly_reset)
         self.assertEqual(t.general_rotation_quiet_minutes, 60)
+        self.assertTrue(t.general_handoff_render_on_screen)
         self.assertEqual(t.transcript_busy_window_sec, 120)
         self.assertFalse(hasattr(t, "topic_idle_seal_minutes"))
         self.assertFalse(t.distill_idle_enabled)
@@ -105,6 +106,10 @@ class TestConfigAndTuning(unittest.TestCase):
                 hq_main(["config", "set", "user_notes_max_lines", "80", "--hq-dir", str(hq_dir)]),
                 0,
             )
+            self.assertEqual(
+                hq_main(["config", "set", "general_handoff_render_on_screen", "false", "--hq-dir", str(hq_dir)]),
+                0,
+            )
             self.assertTrue(cfg.reload_if_changed())
             self.assertEqual(cfg.tuning.commit_debounce_sec, 120)
             self.assertFalse(cfg.tuning.dream_force_nightly)
@@ -115,6 +120,7 @@ class TestConfigAndTuning(unittest.TestCase):
             self.assertEqual(cfg.tuning.distill_cooldown_minutes, 45)
             self.assertFalse(cfg.tuning.dream_skip_if_idle)
             self.assertEqual(cfg.tuning.user_notes_max_lines, 80)
+            self.assertFalse(cfg.tuning.general_handoff_render_on_screen)
 
             with self.assertRaises(ValueError):
                 update_tuning_value(hq_dir, "commit_debounce_sec", "not-an-int")

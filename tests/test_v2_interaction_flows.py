@@ -745,23 +745,36 @@ class TestV2InteractionFlows(unittest.TestCase):
                 daemon.run_once(now=1000 + 54 * 60)
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "active")
 
-                # 30m continuous quiet after last chat (t=1000+25m+30m) -> rotates!
+                # 30m continuous quiet after last chat (t=1000+25m+30m) -> rotates & renders silent on-screen handoff card!
+                ch_sent_before = len(ch.sent)
+                ch_cards_before = len(ch.card_updates)
                 s_rot = daemon.run_once(now=1000 + 55 * 60)
                 self.assertTrue(s_rot.general_rotated)
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "sealed")
                 self.assertEqual(daemon.db.get_session("general:2")["status"], "active")
+                self.assertEqual(daemon.db.get_session("general:2")["turn_count"], 0)
                 self.assertEqual(daemon.db.get_timer(tm["id"])["session_key"], "general:2")
                 self.assertIsNone(daemon.db.get_meta("general_rotation_due"))
+                self.assertIsNone(daemon.db.get_meta("general_handoff_pending"))
+                self.assertEqual(daemon.db.get_meta("handoff_only:general:2"), "1")
+                # On-screen handoff card rendered with zero Feishu push
+                self.assertEqual(len(ch.sent), ch_sent_before)
+                self.assertEqual(len(ch.card_updates), ch_cards_before)
+                general_prompts = [p for p in term.prompt_calls if p["name"] == GENERAL_PANE_NAME]
+                self.assertIn("上轮工作交接状态", general_prompts[-1]["text"])
+                self.assertIn("已完成第一阶段排查", general_prompts[-1]["text"])
 
-                # First Feishu message after daytime rotation carries handoff summary + 1-time subtle notice
+                # First Feishu message after on-screen handoff clears handoff_only, does not repeat handoff summary,
+                # and still carries the 1-time subtle notice
                 ch.inbound.append(InboundMessage(2, "c1", None, "u1", "继续刚才的", message_id="m-after-day"))
                 daemon.run_once(now=1000 + 56 * 60)
+                self.assertIsNone(daemon.db.get_meta("handoff_only:general:2"))
                 general_prompts = [p for p in term.prompt_calls if p["name"] == GENERAL_PANE_NAME]
-                self.assertIn("上一轮会话交接摘要", general_prompts[-1]["text"])
-                self.assertIn("已完成第一阶段排查", general_prompts[-1]["text"])
+                self.assertNotIn("上一轮会话交接摘要", general_prompts[-1]["text"])
                 self.assertIn("当前对话上下文较长", ch.card_updates[-1]["text"])
 
                 # --- Part B: Transcript file size >= 8MB triggers daytime rotation after hot-adjusted quiet window ---
+                # Also verify general_handoff_render_on_screen=False fallback keeps pending summary for next-turn injection
                 big_tfile = Path(tmp) / "gen_big.jsonl"
                 with big_tfile.open("wb") as fh:
                     fh.truncate(8 * 1024 * 1024 + 64)
@@ -774,19 +787,30 @@ class TestV2InteractionFlows(unittest.TestCase):
                     turn_count=5,
                     last_active_at=1000 + 56 * 60,
                 )
-                # Hot-adjust general_rotate_quiet_minutes -> 15 via config set
+                # Hot-adjust general_rotate_quiet_minutes -> 15 and disable on-screen render to test fallback
                 update_tuning_value(hq_dir, "general_rotate_quiet_minutes", "15")
+                update_tuning_value(hq_dir, "general_handoff_render_on_screen", "false")
 
                 # At +10m -> marked due='size', still active
                 daemon.run_once(now=1000 + 66 * 60)
                 self.assertEqual(daemon.db.get_meta("general_rotation_due"), "size")
                 self.assertEqual(daemon.db.get_session("general:2")["status"], "active")
 
-                # At +15m -> rotates general:2 -> general:3!
+                # At +15m -> rotates general:2 -> general:3 without prompt_agent; handoff stays pending for next turn!
+                prompts_before_rot2 = len([p for p in term.prompt_calls if p["name"] == GENERAL_PANE_NAME])
                 s_rot2 = daemon.run_once(now=1000 + 71 * 60)
                 self.assertTrue(s_rot2.general_rotated)
                 self.assertEqual(daemon.db.get_session("general:2")["status"], "sealed")
                 self.assertEqual(daemon.db.get_session("general:3")["status"], "active")
+                self.assertEqual(
+                    len([p for p in term.prompt_calls if p["name"] == GENERAL_PANE_NAME]),
+                    prompts_before_rot2,
+                )
+                self.assertEqual(daemon.db.get_meta("general_handoff_pending"), "1")
+                ch.inbound.append(InboundMessage(3, "c1", None, "u1", "再确认一下", message_id="m-after-day2"))
+                daemon.run_once(now=1000 + 72 * 60)
+                general_prompts2 = [p for p in term.prompt_calls if p["name"] == GENERAL_PANE_NAME]
+                self.assertIn("上一轮会话交接摘要", general_prompts2[-1]["text"])
             finally:
                 daemon.close()
 
@@ -966,22 +990,33 @@ class TestV2InteractionFlows(unittest.TestCase):
                 daemon.run_once(now=5800)  # >3600s since 2000, but only 2800s since transcript write!
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "active")
 
-                # At t=6605 (60m+ quiet since transcript write) -> rotates general:1 -> general:2!
+                # At t=6605 (60m+ quiet since transcript write) -> rotates general:1 -> general:2 and renders on-screen handoff card!
+                ch_sent_before = len(ch.sent)
+                ch_cards_before = len(ch.card_updates)
                 s_rot = daemon.run_once(now=6605)
                 self.assertTrue(s_rot.general_rotated)
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "sealed")
                 self.assertEqual(daemon.db.get_session("general:2")["status"], "active")
+                self.assertEqual(daemon.db.get_session("general:2")["turn_count"], 0)
+                self.assertIsNone(daemon.db.get_meta("general_handoff_pending"))
+                self.assertEqual(daemon.db.get_meta("handoff_only:general:2"), "1")
+                self.assertEqual(len(ch.sent), ch_sent_before)
+                self.assertEqual(len(ch.card_updates), ch_cards_before)
+                handoff_screen_prompt = term.prompt_calls[-1]["text"]
+                self.assertIn("上轮工作交接状态", handoff_screen_prompt)
+                self.assertIn("已完成代码修改，等待明日验收", handoff_screen_prompt)
 
                 # Timer migrated from general:1 -> general:2!
                 tm_after = daemon.db.get_timer(tm["id"])
                 self.assertEqual(tm_after["session_key"], "general:2")
 
-                # First Feishu message after rotation carries handoff summary AND 1-time subtle notice
+                # First Feishu message after rotation clears handoff_only, does not repeat handoff summary,
+                # and carries 1-time subtle notice
                 ch.inbound.append(InboundMessage(1, "c1", None, "u1", "昨天那个容错做完了吗", message_id="m-day2"))
                 daemon.run_once(now=7000)
+                self.assertIsNone(daemon.db.get_meta("handoff_only:general:2"))
                 first_prompt = term.prompt_calls[-1]["text"]
-                self.assertIn("昨日会话交接摘要", first_prompt)
-                self.assertIn("已完成代码修改，等待明日验收", first_prompt)
+                self.assertNotIn("昨日会话交接摘要", first_prompt)
                 first_reply = ch.card_updates[-1]["text"]
                 self.assertIn("🧹 昨晚已整理记忆并开启新对话", first_reply)
 
@@ -993,7 +1028,9 @@ class TestV2InteractionFlows(unittest.TestCase):
                 second_reply = ch.card_updates[-1]["text"]
                 self.assertNotIn("🧹", second_reply)
 
-                # Also verify local Herdr direct input right after another rotation injects via hook!
+                # Also verify local Herdr direct input right after rotation with general_handoff_render_on_screen=False injects via hook!
+                update_tuning_value(hq_dir, "general_handoff_render_on_screen", "false")
+                daemon.config.reload_if_changed()
                 self.assertTrue(daemon.rotate_general_session(now=8000, force=True))
                 self.assertEqual(daemon.db.get_meta("general_handoff_pending"), "1")
             finally:

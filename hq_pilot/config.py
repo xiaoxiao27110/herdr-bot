@@ -32,6 +32,7 @@ TUNING_DESCRIPTIONS: Dict[str, str] = {
     "general_rotate_quiet_minutes": "Continuous quiet minutes required before executing daytime size/turns #General /new rotation",
     "general_nightly_reset": "If true, mark #General for in-place /new rotation after nightly closeout",
     "general_rotation_quiet_minutes": "Continuous quiet minutes required before executing due nightly #General /new rotation",
+    "general_handoff_render_on_screen": "If true, render a silent on-screen handoff summary card in #General right after /new rotation (no channel push)",
     "transcript_busy_window_sec": "Seconds since post-Stop transcript write within which a session is treated as busy",
     "distill_idle_enabled": "If true, enable legacy periodic idle-session distillation polling (false uses state-transition triggers + cooldown batching)",
     "distill_idle_minutes": "Idle threshold in minutes for incremental session distillation",
@@ -70,6 +71,7 @@ class TuningConfig:
     general_rotate_quiet_minutes: int = 30
     general_nightly_reset: bool = True
     general_rotation_quiet_minutes: int = 60
+    general_handoff_render_on_screen: bool = True
     transcript_busy_window_sec: int = 120
     distill_idle_enabled: bool = False
     distill_idle_minutes: int = 60

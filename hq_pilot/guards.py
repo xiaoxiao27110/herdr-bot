@@ -60,6 +60,7 @@ def run_memory_guard(
     if known_repos:
         repo_alt = "|".join(re.escape(r) for r in sorted(known_repos))
         ref_re = re.compile(rf"(?<![A-Za-z0-9_.\-/:])`?((?:{repo_alt}):[A-Za-z0-9_.\-/]+)`?(?!:)")
+        version_tag_re = re.compile(r"^(?:v?\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?|latest)$", re.IGNORECASE)
         md_files: List[Path] = []
         if index_path.exists():
             md_files.append(index_path)
@@ -73,6 +74,9 @@ def run_memory_guard(
             for idx, line in enumerate(text.splitlines(), start=1):
                 for m in ref_re.finditer(line):
                     ref = m.group(1)
+                    _, rel_part = ref.split(":", 1)
+                    if "/" not in rel_part and version_tag_re.match(rel_part):
+                        continue
                     resolved = cfg.resolve_logical_path(ref)
                     if not resolved.exists():
                         rel_md = md.relative_to(root).as_posix()

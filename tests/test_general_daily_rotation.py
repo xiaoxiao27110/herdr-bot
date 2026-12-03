@@ -206,13 +206,17 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 rotated = daemon.rotate_general_session(now=2000)
                 self.assertTrue(rotated)
 
-                # Sent `/new` via send_text (never prompt_agent --wait, never kill_pane)
+                # Default general_handoff_render_on_screen=True:
+                # Sent `/new` via send_text, then rendered silent on-screen handoff card via prompt_agent (never kill_pane, never push channel)
                 self.assertEqual(
-                    term.sent_texts,
-                    [{"name": GENERAL_PANE_NAME, "text": "/new", "enter": True}],
+                    term.sent_texts[0],
+                    {"name": GENERAL_PANE_NAME, "text": "/new", "enter": True},
                 )
-                self.assertEqual(term.prompt_calls, [])
+                self.assertEqual(len(term.prompt_calls), 1)
+                self.assertEqual(term.prompt_calls[0]["name"], GENERAL_PANE_NAME)
+                self.assertIn("上轮工作交接状态", term.prompt_calls[0]["text"])
                 self.assertEqual(term.killed_panes, [])
+                self.assertEqual(daemon.channel.sent, [])
 
                 # Old general:1 unpinned and sealed; caches cleared
                 s1 = daemon.db.get_session("general:1")
@@ -223,7 +227,7 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 self.assertIsNone(daemon.db.get_meta(f"last_reply_pane:{GENERAL_PANE_NAME}"))
                 self.assertIsNone(daemon.db.get_meta("last_input_origin:general:1"))
 
-                # New general:2 created immediately with fresh state
+                # New general:2 created immediately with fresh state + handoff_only marker
                 s2 = daemon.db.get_session("general:2")
                 self.assertIsNotNone(s2)
                 self.assertEqual(s2["track"], "GENERAL")
@@ -232,6 +236,22 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 self.assertIsNone(s2["agent_session_id"])
                 self.assertIsNone(s2["transcript_path"])
                 self.assertEqual(s2["turn_count"], 0)
+                self.assertIsNone(daemon.db.get_meta("general_handoff_pending"))
+                self.assertEqual(daemon.db.get_meta("handoff_only:general:2"), "1")
+
+                # With general_handoff_render_on_screen=False -> pure /new without prompt_agent, keeps general_handoff_pending="1"
+                update_tuning_value(hq_dir, "general_handoff_render_on_screen", "false")
+                daemon.config.reload_if_changed()
+                term.sent_texts.clear()
+                term.prompt_calls.clear()
+                self.assertTrue(daemon.rotate_general_session(now=2500))
+                self.assertEqual(
+                    term.sent_texts,
+                    [{"name": GENERAL_PANE_NAME, "text": "/new", "enter": True}],
+                )
+                self.assertEqual(term.prompt_calls, [])
+                self.assertEqual(daemon.db.get_meta("general_handoff_pending"), "1")
+                self.assertIsNone(daemon.db.get_meta("handoff_only:general:3"))
             finally:
                 daemon.close()
 
@@ -260,9 +280,11 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 term.set_pane(GENERAL_PANE_NAME, status="working")
                 self.assertTrue(daemon.rotate_general_session(now=1600, force=True))
                 self.assertEqual(
-                    term.sent_texts,
-                    [{"name": GENERAL_PANE_NAME, "text": "/new", "enter": True}],
+                    term.sent_texts[0],
+                    {"name": GENERAL_PANE_NAME, "text": "/new", "enter": True},
                 )
+                self.assertEqual(len(term.prompt_calls), 1)
+                self.assertIn("上轮工作交接状态", term.prompt_calls[0]["text"])
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "sealed")
                 self.assertEqual(daemon.db.get_session("general:2")["status"], "active")
             finally:
@@ -420,7 +442,8 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 channel=FakeChannel(),
             )
             try:
-                daemon._ensure_general_session(1000)
+                gen1 = daemon._ensure_general_session(1000)
+                daemon.db.update_session(gen1["session_key"], turn_count=2, last_active_at=1000)
                 term.set_pane(GENERAL_PANE_NAME, status="idle")
 
                 # Seed substantive WAL so nightly Dreaming legitimately runs (not skipped by idle gate)
@@ -455,6 +478,9 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 self.assertIsNone(daemon.db.get_meta("general_rotation_due"))
 
                 # Disable general_nightly_reset=False -> nightly pipeline does NOT mark due or rotate general:2
+                # Give general:2 real user turns so we genuinely verify the toggle (not empty-session guard)
+                daemon.db.update_session("general:2", turn_count=2, last_active_at=9000)
+                daemon.db.delete_meta("handoff_only:general:2")
                 update_tuning_value(hq_dir, "general_nightly_reset", "false")
                 daemon.config.reload_if_changed()
                 self.assertFalse(daemon.config.tuning.general_nightly_reset)
@@ -493,9 +519,11 @@ class TestGeneralDailyRotation(unittest.TestCase):
                 term.set_pane(GENERAL_PANE_NAME, status="idle")
                 daemon._seal_idle_general_sessions(now=1000 + 1440 * 60 + 20)
                 self.assertEqual(
-                    term.sent_texts,
-                    [{"name": GENERAL_PANE_NAME, "text": "/new", "enter": True}],
+                    term.sent_texts[0],
+                    {"name": GENERAL_PANE_NAME, "text": "/new", "enter": True},
                 )
+                self.assertEqual(len(term.prompt_calls), 1)
+                self.assertIn("上轮工作交接状态", term.prompt_calls[0]["text"])
                 self.assertEqual(term.killed_panes, [])
                 self.assertEqual(daemon.db.get_session("general:1")["status"], "sealed")
                 self.assertEqual(daemon.db.get_session("general:2")["status"], "active")

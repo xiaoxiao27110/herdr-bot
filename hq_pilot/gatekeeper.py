@@ -585,6 +585,8 @@ def scan_pane_blocked(
         if not pname or pname not in panes:
             continue
         skey = str(sess["session_key"])
+        if (db.get_meta(f"last_input_origin:{skey}") or "").strip() == "local_tty":
+            continue
         pane = panes[pname]
         if pane.agent_live is False or str(pane.status or "").strip().lower() != "blocked":
             if db.get_meta(f"blocked_approval_card:{skey}") is not None:

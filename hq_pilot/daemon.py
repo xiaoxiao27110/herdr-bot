@@ -2031,6 +2031,8 @@ class HQDaemon:
         if self.channel is None:
             return None
         skey = str(sess.get("session_key") or pane_name)
+        if (self.db.get_meta(f"last_input_origin:{skey}") or "").strip() == "local_tty":
+            return None
         try:
             raw_screen = self.terminal_driver.read_visible_pane(pane_name, lines=30)
         except Exception:

@@ -388,12 +388,13 @@ def handle_hook_event(
                 input_text=cleaned_prompt,
                 now=ts,
             )
-            if event.kind == "user_prompt":
+            if event.kind in {"user_prompt", "session_start"}:
                 if has_user_prompt and db.get_meta(f"handoff_only:{skey}") == "1":
                     db.delete_meta(f"handoff_only:{skey}")
                 if pinned_reason == "manual_input":
                     db.set_meta(f"last_input_origin:{skey}", "local_tty", now=ts)
                     db.delete_meta(f"pending_approval_reply:{skey}")
+                    db.delete_meta(f"blocked_approval_card:{skey}")
                 elif daemon_waiting_cur or pending_approval_cur:
                     db.set_meta(f"last_input_origin:{skey}", "daemon", now=ts)
 

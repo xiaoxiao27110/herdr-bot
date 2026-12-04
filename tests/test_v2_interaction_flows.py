@@ -1383,6 +1383,105 @@ class TestV2InteractionFlows(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_local_tty_conversation_suppresses_blocked_approval_cards_and_recovers_on_feishu(self) -> None:
+        """Manual Herdr TTY conversations on #General must not push blocked questions/approvals to Feishu, while subsequent Feishu dispatches restore remote approvals."""
+
+        class BlockedScreenTerminal(StatusAwareTerminal):
+            def __init__(self):
+                super().__init__(reply_fn=lambda name, text: "已收到远程部署检查请求")
+                self.visible_screens = {}
+
+            def read_visible_pane(self, name: str, lines: int = 30) -> str:
+                return self.visible_screens.get(name, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hq_dir = Path(tmp) / "demo-hq"
+            hq_main(["init", str(hq_dir)])
+            term = BlockedScreenTerminal()
+            ch = IndicatorFakeChannel()
+            daemon = HQDaemon(
+                hq_dir,
+                agent_adapter=NoHeadlessAgyAdapter(),
+                terminal_driver=term,
+                channel=ch,
+            )
+            try:
+                sess = daemon._ensure_general_session(1000)
+                skey = sess["session_key"]
+                term.set_pane(GENERAL_PANE_NAME, status="idle")
+
+                # 1. Local Herdr manual input (both session_start first turn and user_prompt) marks local_tty
+                with patch.dict(os.environ, {"HQ_DIR": str(hq_dir), "HQ_SESSION_KEY": skey}, clear=False):
+                    res = handle_hook_event(
+                        "agy",
+                        {
+                            "hook_event_name": "SessionStart",
+                            "conversation_id": "conv-local-1",
+                            "prompt": "帮我检查一下 taproot 仓库",
+                        },
+                        hq_dir=hq_dir,
+                        now=1005,
+                    )
+                self.assertEqual(res["status"], "ok")
+                self.assertEqual(daemon.db.get_meta(f"last_input_origin:{skey}"), "local_tty")
+
+                # Agent pops up a question/permission prompt -> blocked in Herdr, must NOT push to Feishu
+                term.set_pane(GENERAL_PANE_NAME, status="blocked")
+                term.visible_screens[GENERAL_PANE_NAME] = (
+                    "请选择方案:\n❯ 1. 方案A\n  2. 方案B\n"
+                )
+                daemon.run_once(now=1006)
+                self.assertEqual(ch.sent, [])
+
+                # Defense-in-depth: even direct _ensure_pane_approval_card call refuses to push under local_tty
+                self.assertIsNone(
+                    daemon._ensure_pane_approval_card(sess, GENERAL_PANE_NAME, now=1007)
+                )
+                self.assertEqual(ch.sent, [])
+
+                # 2. Later Feishu message switches origin back to daemon -> blocked prompt pushes to Feishu
+                term.set_pane(GENERAL_PANE_NAME, status="idle")
+                ch.inbound.append(
+                    InboundMessage(
+                        update_id=1,
+                        text="远程帮我执行部署检查",
+                        sender_id="u1",
+                        chat_id="c1",
+                        thread_id=None,
+                        message_id="m-feishu-1",
+                    )
+                )
+                daemon.run_once(now=1020)
+                # Feishu dispatch cleared local_tty origin -> remote blocked approvals work again
+                self.assertNotEqual(daemon.db.get_meta(f"last_input_origin:{skey}"), "local_tty")
+                sent_before_block = len(ch.sent)
+
+                term.set_pane(GENERAL_PANE_NAME, status="blocked")
+                term.visible_screens[GENERAL_PANE_NAME] = "Allow running check? [1. Allow / 2. Deny]"
+                daemon.run_once(now=1026)
+                self.assertEqual(len(ch.sent), sent_before_block + 1)
+                self.assertIn("等待操作审批", ch.sent[-1]["text"])
+
+                # 3. User walks back to Herdr and types manually -> clears blocked card state and suppresses again
+                with patch.dict(os.environ, {"HQ_DIR": str(hq_dir), "HQ_SESSION_KEY": skey}, clear=False):
+                    handle_hook_event(
+                        "agy",
+                        {
+                            "hook_event_name": "PreInvocation",
+                            "conversation_id": "conv-local-1",
+                            "prompt": "我回到终端了，继续手动处理",
+                        },
+                        hq_dir=hq_dir,
+                        now=1030,
+                    )
+                self.assertEqual(daemon.db.get_meta(f"last_input_origin:{skey}"), "local_tty")
+                self.assertIsNone(daemon.db.get_meta(f"blocked_approval_card:{skey}"))
+                term.visible_screens[GENERAL_PANE_NAME] = "另一个本地终端提问？"
+                daemon.run_once(now=1031)
+                self.assertEqual(len(ch.sent), sent_before_block + 1)
+            finally:
+                daemon.close()
+
     def test_remote_approval_numbered_menu_with_cursor_key_sequences(self) -> None:
         """Numbered menus (cursor at item 1 or item 2) generate option buttons + cancel with exact key sequences."""
 
